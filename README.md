@@ -23,6 +23,7 @@ USB HID 固件作为备选后端。
 - 三个一键视频预设：720p20、720p15、1080p8
 - LuCI 配置、状态显示和服务重启
 - 视频与键鼠服务分离，切换预设不会中断控制通道
+- 采集卡冷启动未就绪或重新插入后，视频服务会持续重试并自动恢复
 
 ## 目录
 
@@ -82,7 +83,7 @@ LuCI       ---> Applications ---> luci-app-loongson-kvm
 
 ```sh
 apk add --allow-untrusted \
-  /tmp/loongson-kvm-0.1.0-r19.apk \
+  /tmp/loongson-kvm-0.1.0-r20.apk \
   /tmp/luci-app-loongson-kvm-0.1.0-r3.apk
 
 /etc/init.d/kvm enable
