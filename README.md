@@ -7,6 +7,10 @@ USB HID 固件作为备选后端。
 项目针对定制内核 + ImmortalWrt 用户空间环境开发，不替换久久派 Plus
 原有的 U-Boot、内核或设备树。
 
+## 预览
+
+![99Pi Plus KVM Web 界面](docs/preview.png)
+
 ## 功能
 
 - 浏览器内显示 uStreamer MJPEG 画面
