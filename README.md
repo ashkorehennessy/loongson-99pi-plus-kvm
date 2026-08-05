@@ -83,7 +83,7 @@ LuCI       ---> Applications ---> luci-app-loongson-kvm
 
 ```sh
 apk add --allow-untrusted \
-  /tmp/loongson-kvm-0.1.0-r21.apk \
+  /tmp/loongson-kvm-0.1.0-r20.apk \
   /tmp/luci-app-loongson-kvm-0.1.0-r3.apk
 
 /etc/init.d/kvm enable

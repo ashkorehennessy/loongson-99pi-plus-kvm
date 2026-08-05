@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=loongson-kvm
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=21
+PKG_RELEASE:=20
 
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=OpenAI Codex <codex@openai.com>
@@ -50,15 +50,6 @@ define Package/loongson-kvm/install
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/etc/init.d/kvm $(1)/etc/init.d/kvm
 	$(INSTALL_BIN) ./files/etc/init.d/kvm-video $(1)/etc/init.d/kvm-video
-endef
-
-define Package/loongson-kvm/postinst
-#!/bin/sh
-if [ -z "$${IPKG_INSTROOT}" ]; then
-	/etc/init.d/kvm enabled || /etc/init.d/kvm enable
-	/etc/init.d/kvm-video enabled || /etc/init.d/kvm-video enable
-fi
-exit 0
 endef
 
 $(eval $(call BuildPackage,loongson-kvm))
