@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>99Pi KVM</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <aside id="control-panel">
+      <header>
+        <h1>99Pi KVM</h1>
+        <span id="status" class="offline">连接中…</span>
+        <span id="hint">正在连接控制通道…</span>
+        <button id="fullscreen" type="button">画面全屏</button>
+      </header>
+      <section id="video-presets" aria-label="视频预设">
+        <span class="panel-title">视频预设</span>
+        <button type="button" data-profile="1">流畅 · 720p20</button>
+        <button type="button" data-profile="2">均衡 · 720p15</button>
+        <button type="button" data-profile="3">清晰 · 1080p8</button>
+        <span id="profile-status" role="status" aria-live="polite"></span>
+      </section>
+      <section id="shortcut-bar" aria-label="远程快捷键">
+        <span class="panel-title">快捷键</span>
+        <button type="button" data-mods="5" data-usage="76">Ctrl+Alt+Del</button>
+        <button type="button" data-mods="3" data-usage="41">Ctrl+Shift+Esc</button>
+        <button type="button" data-mods="4" data-usage="61">Alt+F4</button>
+        <button type="button" data-mods="8" data-usage="0">Win</button>
+        <button type="button" data-mods="8" data-usage="15">Win+L</button>
+        <button type="button" data-mods="0" data-usage="70">Print Screen</button>
+        <div class="special-key-row">
+          <select id="special-key" aria-label="更多远程按键"></select>
+          <button id="send-special" type="button">发送</button>
+        </div>
+        <button id="release-all" type="button" title="释放所有远程键盘和鼠标按键">释放全部</button>
+        <span id="shortcut-status" role="status" aria-live="polite"></span>
+      </section>
+      <footer>点击画面后可发送键盘和鼠标事件；断开连接时会自动释放按键。</footer>
+    </aside>
+    <section id="screen-wrap" tabindex="0">
+      <img id="screen" alt="远程屏幕" draggable="false">
+    </section>
+  </main>
+  <script src="app.js?v=17"></script>
+</body>
+</html>

@@ -1,0 +1,804 @@
+#define _DEFAULT_SOURCE
+
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <linux/limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <syslog.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <libwebsockets.h>
+
+#include "kvm_protocol.h"
+
+#define KVM_DEFAULT_SERIAL "/dev/ttyS0"
+#define KVM_DEFAULT_PORT   8081
+
+#define CH9329_HEAD0       0x57
+#define CH9329_HEAD1       0xAB
+#define CH9329_BROADCAST   0xFF
+#define CH9329_CMD_KEY     0x02
+#define CH9329_CMD_MOUSE_ABS 0x04
+#define CH9329_CMD_MOUSE_REL 0x05
+
+enum serial_backend {
+    SERIAL_BACKEND_CH9329,
+    SERIAL_BACKEND_ESP32,
+};
+
+struct daemon_state;
+
+struct client_session {
+    struct client_session *next;
+    struct daemon_state *state;
+    struct lws *wsi;
+    int controller;
+    uint64_t last_rx_ms;
+    unsigned char tx[LWS_PRE + KVM_PROTO_MAX_FRAME];
+    size_t tx_len;
+};
+
+struct uart_parser {
+    uint8_t frame[KVM_PROTO_MAX_FRAME];
+    size_t length;
+    size_t expected;
+};
+
+struct daemon_state {
+    int serial_fd;
+    int websocket_port;
+    int blind_serial;
+    enum serial_backend backend;
+    struct lws_context *context;
+    struct client_session *clients;
+    struct client_session *controller;
+    struct uart_parser parser;
+    uint8_t tx_seq;
+    uint8_t keyboard_report[8];
+    uint16_t mouse_x;
+    uint16_t mouse_y;
+    uint8_t mouse_buttons;
+    uint64_t last_profile_change_ms;
+};
+
+static struct daemon_state *g_state;
+static volatile sig_atomic_t g_running = 1;
+
+static void handle_signal(int signal_number)
+{
+    (void)signal_number;
+    g_running = 0;
+
+    /* Newer libwebsockets ignores lws_service()'s timeout and may be asleep
+     * in its poll loop. Wake it so procd can stop us without SIGKILL. */
+    if (g_state && g_state->context)
+        lws_cancel_service(g_state->context);
+}
+
+static int install_signal_handlers(void)
+{
+    struct sigaction action;
+    struct sigaction child_action;
+
+    memset(&action, 0, sizeof(action));
+    sigemptyset(&action.sa_mask);
+    action.sa_handler = handle_signal;
+
+    if (sigaction(SIGINT, &action, NULL) < 0 ||
+        sigaction(SIGTERM, &action, NULL) < 0)
+        return -1;
+
+    memset(&child_action, 0, sizeof(child_action));
+    sigemptyset(&child_action.sa_mask);
+    child_action.sa_handler = SIG_IGN;
+    child_action.sa_flags = SA_NOCLDWAIT;
+    if (sigaction(SIGCHLD, &child_action, NULL) < 0)
+        return -1;
+
+    return 0;
+}
+
+static int open_serial(const char *path)
+{
+    struct termios tio;
+    int fd;
+
+    fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0) {
+        syslog(LOG_ERR, "cannot open serial %s: %s", path, strerror(errno));
+        return -1;
+    }
+
+    if (tcgetattr(fd, &tio) < 0) {
+        syslog(LOG_ERR, "cannot read serial attributes: %s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+
+    cfmakeraw(&tio);
+    cfsetispeed(&tio, B115200);
+    cfsetospeed(&tio, B115200);
+    tio.c_cflag = (tio.c_cflag & ~CSIZE) | CS8;
+    tio.c_cflag |= CLOCAL | CREAD;
+    tio.c_cflag &= ~(PARENB | CSTOPB | CRTSCTS);
+    tio.c_cc[VMIN] = 0;
+    tio.c_cc[VTIME] = 0;
+
+    if (tcsetattr(fd, TCSANOW, &tio) < 0) {
+        syslog(LOG_ERR, "cannot configure serial %s: %s", path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+
+    tcflush(fd, TCIOFLUSH);
+    return fd;
+}
+
+static int serial_write_all(int fd, const uint8_t *data, size_t length)
+{
+    size_t offset = 0;
+
+    while (offset < length) {
+        ssize_t written = write(fd, data + offset, length - offset);
+
+        if (written > 0) {
+            offset += (size_t)written;
+            continue;
+        }
+        if (written < 0 && errno == EINTR)
+            continue;
+        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+            if (poll(&pfd, 1, 100) > 0)
+                continue;
+        }
+        return -1;
+    }
+
+    return 0;
+}
+
+static int ch9329_send(uint8_t command, const uint8_t *payload,
+                       size_t payload_len)
+{
+    uint8_t frame[6 + 64];
+    uint8_t sum = 0;
+    size_t length;
+
+    if (payload_len > 64)
+        return -1;
+
+    frame[0] = CH9329_HEAD0;
+    frame[1] = CH9329_HEAD1;
+    frame[2] = CH9329_BROADCAST;
+    frame[3] = command;
+    frame[4] = (uint8_t)payload_len;
+    if (payload_len)
+        memcpy(frame + 5, payload, payload_len);
+
+    length = 5 + payload_len;
+    for (size_t i = 0; i < length; i++)
+        sum = (uint8_t)(sum + frame[i]);
+    frame[length++] = sum;
+
+    return serial_write_all(g_state->serial_fd, frame, length);
+}
+
+static int ch9329_send_keyboard(void)
+{
+    return ch9329_send(CH9329_CMD_KEY, g_state->keyboard_report,
+                       sizeof(g_state->keyboard_report));
+}
+
+static uint16_t ch9329_absolute(uint16_t coordinate)
+{
+    if (coordinate > 32767)
+        coordinate = 32767;
+    return (uint16_t)(((uint32_t)coordinate * 4095U + 16383U) / 32767U);
+}
+
+static int ch9329_send_absolute(uint16_t x, uint16_t y, int8_t wheel,
+                                uint8_t buttons)
+{
+    uint8_t report[7];
+
+    x = ch9329_absolute(x);
+    y = ch9329_absolute(y);
+    report[0] = 0x02;
+    report[1] = buttons & 0x07;
+    report[2] = (uint8_t)x;
+    report[3] = (uint8_t)(x >> 8);
+    report[4] = (uint8_t)y;
+    report[5] = (uint8_t)(y >> 8);
+    report[6] = (uint8_t)wheel;
+    return ch9329_send(CH9329_CMD_MOUSE_ABS, report, sizeof(report));
+}
+
+static int ch9329_update_key(const uint8_t *payload)
+{
+    uint8_t action = payload[0];
+    uint8_t usage = payload[2];
+    size_t empty = 0;
+
+    g_state->keyboard_report[0] = payload[1];
+    if (usage) {
+        for (size_t i = 2; i < sizeof(g_state->keyboard_report); i++) {
+            if (g_state->keyboard_report[i] == usage) {
+                if (action == KVM_KEY_RELEASE) {
+                    memmove(g_state->keyboard_report + i,
+                            g_state->keyboard_report + i + 1,
+                            sizeof(g_state->keyboard_report) - i - 1);
+                    g_state->keyboard_report[7] = 0;
+                }
+                return ch9329_send_keyboard();
+            }
+            if (!g_state->keyboard_report[i] && !empty)
+                empty = i;
+        }
+
+        if (action == KVM_KEY_PRESS && empty)
+            g_state->keyboard_report[empty] = usage;
+    }
+
+    return ch9329_send_keyboard();
+}
+
+static int clamp_i8(int value)
+{
+    if (value > 127)
+        return 127;
+    if (value < -127)
+        return -127;
+    return value;
+}
+
+static int ch9329_send_relative_report(int8_t dx, int8_t dy, int8_t wheel,
+                                       uint8_t buttons)
+{
+    uint8_t report[5] = {
+        0x01, buttons & 0x07, (uint8_t)dx, (uint8_t)dy, (uint8_t)wheel,
+    };
+
+    return ch9329_send(CH9329_CMD_MOUSE_REL, report, sizeof(report));
+}
+
+static int ch9329_send_relative(const uint8_t *payload)
+{
+    int dx = (int16_t)kvm_proto_le16(payload);
+    int dy = (int16_t)kvm_proto_le16(payload + 2);
+    int8_t wheel = (int8_t)payload[4];
+    uint8_t buttons = payload[5] & 0x07;
+    int first = 1;
+
+    do {
+        int step_x = clamp_i8(dx);
+        int step_y = clamp_i8(dy);
+
+        if (ch9329_send_relative_report((int8_t)step_x, (int8_t)step_y,
+                                        first ? wheel : 0, buttons) < 0)
+            return -1;
+        dx -= step_x;
+        dy -= step_y;
+        first = 0;
+    } while (dx || dy);
+
+    g_state->mouse_buttons = buttons;
+    return 0;
+}
+
+static int ch9329_handle_command(const uint8_t *frame)
+{
+    const uint8_t *payload = kvm_proto_payload(frame);
+
+    switch (kvm_proto_type(frame)) {
+    case KVM_MSG_KEY:
+        return ch9329_update_key(payload);
+    case KVM_MSG_MOUSE:
+        return ch9329_send_relative(payload);
+    case KVM_MSG_MOUSE_ABS:
+    {
+        uint8_t old_buttons = g_state->mouse_buttons;
+        int8_t wheel = (int8_t)payload[4];
+
+        g_state->mouse_x = kvm_proto_le16(payload);
+        g_state->mouse_y = kvm_proto_le16(payload + 2);
+        g_state->mouse_buttons = payload[5] & 0x07;
+        /* Keep the absolute report position-only. Hosts which ignore its
+         * button bits commonly ignore its wheel field as well. */
+        if (ch9329_send_absolute(g_state->mouse_x, g_state->mouse_y,
+                                 0,
+                                 g_state->mouse_buttons) < 0)
+            return -1;
+
+        /* Some hosts use CH9329 absolute reports for positioning but ignore
+         * their button and wheel fields. Send button edges and wheel motion
+         * through the conventional relative mouse report. */
+        if (old_buttons != g_state->mouse_buttons || wheel)
+            return ch9329_send_relative_report(0, 0, wheel,
+                                                g_state->mouse_buttons);
+        return 0;
+    }
+    case KVM_MSG_RELEASE_ALL:
+        memset(g_state->keyboard_report, 0,
+               sizeof(g_state->keyboard_report));
+        g_state->mouse_buttons = 0;
+        if (ch9329_send_keyboard() < 0)
+            return -1;
+        if (ch9329_send_absolute(g_state->mouse_x, g_state->mouse_y, 0, 0) < 0)
+            return -1;
+        return ch9329_send_relative_report(0, 0, 0, 0);
+    default:
+        return 0;
+    }
+}
+
+static int device_send_command(const uint8_t *frame, size_t length)
+{
+    if (g_state->backend == SERIAL_BACKEND_CH9329)
+        return ch9329_handle_command(frame);
+    return serial_write_all(g_state->serial_fd, frame, length);
+}
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL +
+           (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static void send_release_all(void)
+{
+    uint8_t frame[KVM_PROTO_MAX_FRAME];
+    size_t length;
+
+    length = kvm_proto_build(frame, KVM_MSG_RELEASE_ALL,
+                             ++g_state->tx_seq, NULL, 0);
+    if (length && device_send_command(frame, length) < 0)
+        syslog(LOG_WARNING, "failed to send release-all: %s", strerror(errno));
+}
+
+static void add_client(struct client_session *client)
+{
+    client->next = g_state->clients;
+    g_state->clients = client;
+}
+
+static void remove_client(struct client_session *client)
+{
+    struct client_session **cursor = &g_state->clients;
+
+    while (*cursor) {
+        if (*cursor == client) {
+            *cursor = client->next;
+            break;
+        }
+        cursor = &(*cursor)->next;
+    }
+
+    if (g_state->controller == client)
+        g_state->controller = NULL;
+}
+
+static void queue_to_client(struct client_session *client,
+                            const uint8_t *frame, size_t length)
+{
+    if (length > KVM_PROTO_MAX_FRAME)
+        return;
+
+    memcpy(client->tx + LWS_PRE, frame, length);
+    client->tx_len = length;
+    lws_callback_on_writable(client->wsi);
+}
+
+static void queue_ack(struct client_session *client, uint8_t sequence,
+                      uint8_t status)
+{
+    uint8_t payload[2] = { sequence, status };
+    uint8_t frame[KVM_PROTO_MAX_FRAME];
+    size_t length = kvm_proto_build(frame, KVM_MSG_ACK, ++g_state->tx_seq,
+                                    payload, sizeof(payload));
+
+    queue_to_client(client, frame, length);
+}
+
+static int valid_client_command(const uint8_t *frame)
+{
+    uint8_t type = kvm_proto_type(frame);
+    uint16_t payload_len = kvm_proto_payload_length(frame);
+
+    switch (type) {
+    case KVM_MSG_KEY:
+        return payload_len == 3;
+    case KVM_MSG_MOUSE:
+        return payload_len == 6;
+    case KVM_MSG_MOUSE_ABS:
+        return payload_len == 6;
+    case KVM_MSG_RELEASE_ALL:
+    case KVM_MSG_HELLO:
+    case KVM_MSG_PING:
+        return payload_len == 0;
+    case KVM_MSG_VIDEO_PROFILE:
+        return payload_len == 1;
+    default:
+        return 0;
+    }
+}
+
+static void broadcast_uart_frame(const uint8_t *frame, size_t length)
+{
+    struct client_session *client;
+
+    for (client = g_state->clients; client; client = client->next)
+        queue_to_client(client, frame, length);
+}
+
+static void parser_reset(struct uart_parser *parser)
+{
+    parser->length = 0;
+    parser->expected = 0;
+}
+
+static void parser_feed(struct uart_parser *parser, uint8_t byte)
+{
+    if (parser->length == 0) {
+        if (byte == KVM_PROTO_MAGIC0)
+            parser->frame[parser->length++] = byte;
+        return;
+    }
+
+    if (parser->length == 1 && byte != KVM_PROTO_MAGIC1) {
+        parser_reset(parser);
+        if (byte == KVM_PROTO_MAGIC0)
+            parser->frame[parser->length++] = byte;
+        return;
+    }
+
+    if (parser->length >= sizeof(parser->frame)) {
+        parser_reset(parser);
+        return;
+    }
+
+    parser->frame[parser->length++] = byte;
+
+    if (parser->length == 7) {
+        size_t payload_len = kvm_proto_le16(parser->frame + 5);
+        if (payload_len > KVM_PROTO_MAX_PAYLOAD) {
+            parser_reset(parser);
+            return;
+        }
+        parser->expected = 9 + payload_len;
+    }
+
+    if (parser->expected && parser->length == parser->expected) {
+        if (kvm_proto_validate(parser->frame, parser->length))
+            broadcast_uart_frame(parser->frame, parser->length);
+        parser_reset(parser);
+    }
+}
+
+static void pump_serial(void)
+{
+    uint8_t buffer[256];
+    ssize_t count;
+
+    do {
+        count = read(g_state->serial_fd, buffer, sizeof(buffer));
+        if (count > 0) {
+            for (ssize_t i = 0; i < count; i++)
+                parser_feed(&g_state->parser, buffer[i]);
+        }
+    } while (count > 0);
+}
+
+static void discard_serial_input(void)
+{
+    uint8_t buffer[256];
+
+    /* Blind mode deliberately does not parse UART data. Drain it anyway so
+     * ACKs from older ESP32 firmware and console output cannot fill the tty
+     * receive buffer. */
+    while (read(g_state->serial_fd, buffer, sizeof(buffer)) > 0)
+        ;
+}
+
+static void watchdog_controller(void)
+{
+    struct client_session *client;
+    struct client_session *candidate;
+    uint64_t now;
+
+    client = g_state->controller;
+    if (!client)
+        return;
+
+    now = monotonic_ms();
+    if (!now || !client->last_rx_ms || now - client->last_rx_ms <= 5000)
+        return;
+
+    syslog(LOG_WARNING, "controller heartbeat expired; releasing control");
+    send_release_all();
+    client->controller = 0;
+    g_state->controller = NULL;
+
+    /* A second browser tab may have been connected as view-only. Let it
+     * take over after the original tab has gone stale. */
+    for (candidate = g_state->clients; candidate; candidate = candidate->next) {
+        if (candidate == client)
+            continue;
+        candidate->controller = 1;
+        candidate->last_rx_ms = now;
+        g_state->controller = candidate;
+        syslog(LOG_INFO, "transferred control to another client");
+        break;
+    }
+}
+
+static int schedule_video_profile(uint8_t profile)
+{
+    uint64_t now = monotonic_ms();
+    pid_t child;
+    char argument[2];
+
+    if (profile < 1 || profile > 3)
+        return -1;
+    if (now && g_state->last_profile_change_ms &&
+        now - g_state->last_profile_change_ms < 3000)
+        return -1;
+
+    child = fork();
+    if (child < 0) {
+        syslog(LOG_WARNING, "cannot start video profile helper: %s",
+               strerror(errno));
+        return -1;
+    }
+    if (child == 0) {
+        argument[0] = (char)('0' + profile);
+        argument[1] = '\0';
+        execl("/usr/sbin/kvm-video-profile", "kvm-video-profile",
+              argument, (char *)NULL);
+        _exit(127);
+    }
+
+    g_state->last_profile_change_ms = now;
+    syslog(LOG_INFO, "switching to video profile %u", profile);
+    return 0;
+}
+
+static int callback_kvm(struct lws *wsi, enum lws_callback_reasons reason,
+                        void *user, void *in, size_t length)
+{
+    struct client_session *client = user;
+
+    switch (reason) {
+    case LWS_CALLBACK_ESTABLISHED:
+        client->state = g_state;
+        client->wsi = wsi;
+        client->last_rx_ms = monotonic_ms();
+
+        /* This is a single-user KVM. A newly opened page is the most useful
+         * recovery path when an old browser connection is half-dead. */
+        if (g_state->controller && g_state->controller != client) {
+            syslog(LOG_INFO, "replacing previous controller connection");
+            send_release_all();
+            g_state->controller->controller = 0;
+        }
+        client->controller = 1;
+        add_client(client);
+        g_state->controller = client;
+        return 0;
+
+    case LWS_CALLBACK_RECEIVE:
+    {
+        uint8_t command_type;
+
+        if (!client->controller || !in || length > KVM_PROTO_MAX_FRAME)
+            return 0;
+        if (!lws_is_final_fragment(wsi) || lws_remaining_packet_payload(wsi))
+            return 0;
+        if (!kvm_proto_validate(in, length) || !valid_client_command(in))
+            return 0;
+
+        client->last_rx_ms = monotonic_ms();
+        command_type = kvm_proto_type(in);
+
+        /* HELLO is only a browser/daemon handshake. Do not put it on the
+         * console UART. */
+        if (command_type == KVM_MSG_HELLO) {
+            queue_ack(client, kvm_proto_seq(in), 0);
+            return 0;
+        }
+
+        if (command_type == KVM_MSG_VIDEO_PROFILE) {
+            int result = schedule_video_profile(kvm_proto_payload(in)[0]);
+            queue_ack(client, kvm_proto_seq(in), result == 0 ? 0 : 1);
+            return 0;
+        }
+
+        /* ESP32 needs a heartbeat for its HID release watchdog. CH9329 has
+         * no equivalent watchdog, so resend keyboard state once per second;
+         * this repairs a report that may have been corrupted by ttyS0
+         * console output interleaving with the daemon's serial write. */
+        if (command_type == KVM_MSG_PING) {
+            int result;
+
+            if (g_state->backend == SERIAL_BACKEND_CH9329)
+                result = ch9329_send_keyboard();
+            else
+                result = serial_write_all(g_state->serial_fd, in, length);
+            if (result == 0 &&
+                g_state->backend == SERIAL_BACKEND_CH9329)
+                result = ch9329_send_relative_report(
+                    0, 0, 0, g_state->mouse_buttons);
+            if (result < 0) {
+                syslog(LOG_WARNING, "serial heartbeat failed: %s",
+                       strerror(errno));
+                queue_ack(client, kvm_proto_seq(in), 1);
+            } else {
+                queue_ack(client, kvm_proto_seq(in), 0);
+            }
+            return 0;
+        }
+
+        if (device_send_command(in, length) < 0) {
+            syslog(LOG_WARNING, "serial write failed: %s", strerror(errno));
+            queue_ack(client, kvm_proto_seq(in), 1);
+        }
+        return 0;
+    }
+
+    case LWS_CALLBACK_SERVER_WRITEABLE:
+        if (client->tx_len) {
+            int written = lws_write(wsi, client->tx + LWS_PRE,
+                                    client->tx_len, LWS_WRITE_BINARY);
+            if (written < 0 || (size_t)written != client->tx_len)
+                return -1;
+            client->tx_len = 0;
+        }
+        return 0;
+
+    case LWS_CALLBACK_CLOSED:
+        if (client->controller)
+            send_release_all();
+        remove_client(client);
+        return 0;
+
+    default:
+        return 0;
+    }
+}
+
+static struct lws_protocols protocols[] = {
+    {
+        .name = "kvm-v1",
+        .callback = callback_kvm,
+        .per_session_data_size = sizeof(struct client_session),
+        .rx_buffer_size = KVM_PROTO_MAX_FRAME,
+    },
+    {
+        .name = NULL,
+        .callback = NULL,
+        .per_session_data_size = 0,
+        .rx_buffer_size = 0,
+        .id = 0,
+        .user = NULL,
+        .tx_packet_size = 0,
+    },
+};
+
+static void print_usage(const char *program)
+{
+    fprintf(stderr,
+            "Usage: %s [-d serial] [-p websocket-port] "
+            "[-e ch9329|esp32] [-b]\n", program);
+}
+
+int main(int argc, char **argv)
+{
+    struct daemon_state state;
+    struct lws_context_creation_info info;
+    const char *serial_path = KVM_DEFAULT_SERIAL;
+    int option;
+
+    memset(&state, 0, sizeof(state));
+    state.websocket_port = KVM_DEFAULT_PORT;
+    state.backend = SERIAL_BACKEND_CH9329;
+
+    while ((option = getopt(argc, argv, "d:p:e:bh")) != -1) {
+        switch (option) {
+        case 'd':
+            serial_path = optarg;
+            break;
+        case 'p':
+            state.websocket_port = atoi(optarg);
+            break;
+        case 'e':
+            if (!strcmp(optarg, "ch9329"))
+                state.backend = SERIAL_BACKEND_CH9329;
+            else if (!strcmp(optarg, "esp32"))
+                state.backend = SERIAL_BACKEND_ESP32;
+            else {
+                fprintf(stderr, "invalid serial backend: %s\n", optarg);
+                return 2;
+            }
+            break;
+        case 'b':
+            state.blind_serial = 1;
+            break;
+        case 'h':
+        default:
+            print_usage(argv[0]);
+            return option == 'h' ? 0 : 2;
+        }
+    }
+
+    if (state.websocket_port < 1 || state.websocket_port > 65535) {
+        fprintf(stderr, "invalid websocket port\n");
+        return 2;
+    }
+
+    openlog("kvm-daemon", LOG_PID, LOG_DAEMON);
+    if (install_signal_handlers() < 0) {
+        syslog(LOG_ERR, "cannot install signal handlers: %s", strerror(errno));
+        closelog();
+        return 1;
+    }
+
+    state.serial_fd = open_serial(serial_path);
+    if (state.serial_fd < 0)
+        return 1;
+
+    g_state = &state;
+    memset(&info, 0, sizeof(info));
+    info.port = state.websocket_port;
+    info.protocols = protocols;
+    info.options = LWS_SERVER_OPTION_DISABLE_IPV6;
+
+    state.context = lws_create_context(&info);
+    if (!state.context) {
+        syslog(LOG_ERR, "cannot create websocket context");
+        close(state.serial_fd);
+        return 1;
+    }
+
+    lws_set_log_level(LLL_ERR | LLL_WARN, NULL);
+    syslog(LOG_INFO,
+           "started on %s and websocket port %d (backend=%s, blind=%d)",
+           serial_path, state.websocket_port,
+           state.backend == SERIAL_BACKEND_CH9329 ? "ch9329" : "esp32",
+           state.blind_serial);
+
+    while (g_running) {
+        if (lws_service(state.context, 0) < 0) {
+            syslog(LOG_WARNING, "websocket service loop failed");
+            break;
+        }
+        if (state.blind_serial)
+            discard_serial_input();
+        else
+            pump_serial();
+        watchdog_controller();
+    }
+
+    if (state.controller) {
+        send_release_all();
+        /* At 115200 baud this is enough time for the short release frame to
+         * leave the UART, while avoiding an unbounded tcdrain() on a console
+         * UART with a missing peer. */
+        usleep(20000);
+    }
+
+    lws_context_destroy(state.context);
+    close(state.serial_fd);
+    closelog();
+    return 0;
+}

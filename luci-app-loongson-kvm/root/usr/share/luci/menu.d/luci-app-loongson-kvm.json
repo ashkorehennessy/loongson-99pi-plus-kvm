@@ -1,0 +1,14 @@
+{
+	"admin/services/loongson-kvm": {
+		"title": "KVM",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "loongson-kvm/config"
+		},
+		"depends": {
+			"acl": [ "luci-app-loongson-kvm" ],
+			"uci": { "kvm": true }
+		}
+	}
+}

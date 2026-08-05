@@ -1,0 +1,27 @@
+#!/bin/sh
+
+case "$1" in
+	1)
+		resolution='1280x720'
+		fps='20'
+		;;
+	2)
+		resolution='1280x720'
+		fps='15'
+		;;
+	3)
+		resolution='1920x1080'
+		fps='8'
+		;;
+	*)
+		exit 2
+		;;
+esac
+
+uci -q batch <<EOF
+set kvm.main.resolution='$resolution'
+set kvm.main.fps='$fps'
+commit kvm
+EOF
+
+/etc/init.d/kvm-video restart

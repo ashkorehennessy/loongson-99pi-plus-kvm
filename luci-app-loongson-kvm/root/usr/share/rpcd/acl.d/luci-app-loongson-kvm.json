@@ -1,0 +1,17 @@
+{
+	"luci-app-loongson-kvm": {
+		"description": "Grant access to Loongson KVM configuration",
+		"read": {
+			"ubus": {
+				"service": [ "list" ]
+			},
+			"uci": [ "kvm" ]
+		},
+		"write": {
+			"ubus": {
+				"luci": [ "setInitAction" ]
+			},
+			"uci": [ "kvm" ]
+		}
+	}
+}

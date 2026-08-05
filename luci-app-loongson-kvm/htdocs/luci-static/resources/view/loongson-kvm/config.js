@@ -1,0 +1,182 @@
+'use strict';
+'require dom';
+'require form';
+'require poll';
+'require rpc';
+'require uci';
+'require ui';
+'require view';
+
+const callServiceList = rpc.declare({
+	object: 'service',
+	method: 'list',
+	params: [ 'name' ],
+	expect: { '': {} }
+});
+
+const callInitAction = rpc.declare({
+	object: 'luci',
+	method: 'setInitAction',
+	params: [ 'name', 'action' ],
+	expect: { result: false }
+});
+
+function getServiceStatus() {
+	return Promise.all([
+		L.resolveDefault(callServiceList('kvm'), {}),
+		L.resolveDefault(callServiceList('kvm-video'), {})
+	]).then(function(results) {
+		const instances = results[0]?.kvm?.instances || {};
+		const videoInstances = results[1]?.['kvm-video']?.instances || {};
+		return {
+			daemon: instances?.daemon?.running === true,
+			streamer: videoInstances?.ustreamer?.running === true
+		};
+	});
+}
+
+function statusBadge(label, running) {
+	return E('span', {
+		'class': 'label-status',
+		'style': 'display:inline-block;margin-right:1.5em;color:' +
+			(running ? 'green' : 'red')
+	}, [ E('strong', {}, [ label + ': ' + (running ? _('RUNNING') : _('NOT RUNNING')) ]) ]);
+}
+
+function streamUrl(port) {
+	let hostname = window.location.hostname;
+	if (hostname.includes(':') && !hostname.startsWith('['))
+		hostname = '[' + hostname + ']';
+	return 'http://' + hostname + ':' + port + '/';
+}
+
+return view.extend({
+	load() {
+		return Promise.all([ uci.load('kvm') ]);
+	},
+
+	render(data) {
+		let m, s, o;
+		const streamPort = uci.get(data[0], 'main', 'stream_port') || '8080';
+
+		m = new form.Map('kvm', _('Loongson KVM'),
+			_('Configure the 99Pi Plus video stream and CH9329/ESP32 control bridge. Saving and applying changes restarts the service.'));
+
+		s = m.section(form.TypedSection);
+		s.anonymous = true;
+		s.render = function() {
+			const state = E('span', { 'id': 'kvm_service_status' }, [ _('Collecting data…') ]);
+			const restart = E('button', {
+				'class': 'btn cbi-button cbi-button-action',
+				'click': function(ev) {
+					ev.preventDefault();
+					ev.currentTarget.disabled = true;
+					ev.currentTarget.classList.add('spinning');
+					return Promise.all([
+						callInitAction('kvm', 'restart'),
+						callInitAction('kvm-video', 'restart')
+					]).then(function() {
+						ui.addNotification(null, E('p', {}, [ _('KVM service restarted.') ]));
+					}).catch(function(err) {
+						ui.addNotification(null, E('p', {}, [ err.message ]), 'error');
+					}).finally(function() {
+						ev.currentTarget.disabled = false;
+						ev.currentTarget.classList.remove('spinning');
+					});
+				}
+			}, [ _('Restart service') ]);
+
+			poll.add(function() {
+				return getServiceStatus().then(function(status) {
+					dom.content(state, [
+						statusBadge(_('Control'), status.daemon),
+						statusBadge(_('Video'), status.streamer)
+					]);
+				});
+			});
+
+			return E('div', { 'class': 'cbi-section' }, [
+				E('p', {}, [ state ]),
+				E('p', {}, [
+					E('a', {
+						'class': 'btn cbi-button cbi-button-apply',
+						'href': streamUrl(streamPort),
+						'target': '_blank',
+						'rel': 'noreferrer noopener'
+					}, [ _('Open KVM') ]),
+					' ', restart
+				])
+			]);
+		};
+
+		s = m.section(form.NamedSection, 'main', 'kvm', _('Settings'));
+		s.addremove = false;
+		s.tab('video', _('Video'));
+		s.tab('control', _('Keyboard & Mouse'));
+		s.tab('network', _('Network'));
+
+		o = s.taboption('video', form.ListValue, 'resolution', _('Resolution'),
+			_('720p at 15 FPS is the recommended remote profile; 1080p at 60 FPS is intended for LAN use.'));
+		o.value('1280x720', '1280×720');
+		o.value('1920x1080', '1920×1080');
+		o.default = '1280x720';
+		o.rmempty = false;
+
+		o = s.taboption('video', form.ListValue, 'fps', _('Frame rate'));
+		[ '5', '8', '10', '15', '18', '20', '30', '60' ].forEach(function(fps) {
+			o.value(fps, fps + ' FPS');
+		});
+		o.default = '15';
+		o.rmempty = false;
+
+		o = s.taboption('video', form.Value, 'video_device', _('Capture device'));
+		o.default = '/dev/video0';
+		o.placeholder = '/dev/video0';
+		o.rmempty = false;
+
+		o = s.taboption('video', form.Flag, 'slowdown', _('Idle slowdown'),
+			_('Reduce capture rate when no stream client is connected.'));
+		o.default = o.enabled;
+		o.rmempty = false;
+
+		o = s.taboption('video', form.Value, 'drop_same_frames', _('Drop identical frames'),
+			_('Skip byte-identical JPEG frames to reduce traffic on static screens. A fresh frame is sent after this many consecutive drops; set to 0 to disable.'));
+		o.default = '30';
+		o.datatype = 'range(0,60)';
+		o.placeholder = '30';
+		o.rmempty = false;
+
+		o = s.taboption('control', form.ListValue, 'backend', _('Serial HID backend'));
+		o.value('ch9329', 'CH9329');
+		o.value('esp32', 'ESP32-S3');
+		o.default = 'ch9329';
+		o.rmempty = false;
+
+		o = s.taboption('control', form.Value, 'serial', _('Serial device'));
+		o.default = '/dev/ttyS0';
+		o.placeholder = '/dev/ttyS0';
+		o.rmempty = false;
+
+		o = s.taboption('control', form.Flag, 'blind', _('Blind serial mode'),
+			_('Do not depend on UART replies. Keep enabled for TX-only CH9329 wiring.'));
+		o.default = o.enabled;
+		o.rmempty = false;
+
+		o = s.taboption('network', form.Value, 'stream_host', _('Video listen address'));
+		o.default = '0.0.0.0';
+		o.datatype = 'ipaddr';
+		o.rmempty = false;
+
+		o = s.taboption('network', form.Value, 'stream_port', _('Video and web port'));
+		o.default = '8080';
+		o.datatype = 'port';
+		o.rmempty = false;
+
+		o = s.taboption('network', form.Value, 'websocket_port', _('Control WebSocket port'));
+		o.default = '8081';
+		o.datatype = 'port';
+		o.rmempty = false;
+
+		return m.render();
+	}
+});
