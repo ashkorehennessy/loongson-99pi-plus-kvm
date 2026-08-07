@@ -30,7 +30,8 @@ function getServiceStatus() {
 		const videoInstances = results[1]?.['kvm-video']?.instances || {};
 		return {
 			daemon: instances?.daemon?.running === true,
-			streamer: videoInstances?.ustreamer?.running === true
+			streamer: videoInstances?.ustreamer?.running === true,
+			audio: videoInstances?.audio?.running === true
 		};
 	});
 }
@@ -90,7 +91,8 @@ return view.extend({
 				return getServiceStatus().then(function(status) {
 					dom.content(state, [
 						statusBadge(_('Control'), status.daemon),
-						statusBadge(_('Video'), status.streamer)
+						statusBadge(_('Video'), status.streamer),
+						statusBadge(_('Audio'), status.audio)
 					]);
 				});
 			});
@@ -112,6 +114,7 @@ return view.extend({
 		s = m.section(form.NamedSection, 'main', 'kvm', _('Settings'));
 		s.addremove = false;
 		s.tab('video', _('Video'));
+		s.tab('audio', _('Audio'));
 		s.tab('control', _('Keyboard & Mouse'));
 		s.tab('network', _('Network'));
 
@@ -121,6 +124,32 @@ return view.extend({
 		o.value('1920x1080', '1920×1080');
 		o.default = '1280x720';
 		o.rmempty = false;
+
+		o = s.taboption('audio', form.Flag, 'audio_enabled', _('Enable HDMI audio'),
+			_('Expose MS2109 HDMI audio to the browser. The capture device remains idle until a listener connects.'));
+		o.default = o.enabled;
+		o.rmempty = false;
+
+		o = s.taboption('audio', form.Value, 'audio_device', _('Audio capture device'));
+		o.default = 'hw:CARD=U0x345f0x2109,DEV=0';
+		o.placeholder = 'hw:CARD=U0x345f0x2109,DEV=0';
+		o.rmempty = false;
+		o.depends('audio_enabled', '1');
+
+		o = s.taboption('audio', form.ListValue, 'audio_rate', _('Sample rate'));
+		o.value('44100', '44.1 kHz');
+		o.value('48000', '48 kHz');
+		o.default = '48000';
+		o.rmempty = false;
+		o.depends('audio_enabled', '1');
+
+		o = s.taboption('audio', form.ListValue, 'audio_channels', _('Browser channels'),
+			_('Mono halves audio bandwidth; stereo preserves the original HDMI channels.'));
+		o.value('1', _('Mono (recommended)'));
+		o.value('2', _('Stereo'));
+		o.default = '1';
+		o.rmempty = false;
+		o.depends('audio_enabled', '1');
 
 		o = s.taboption('video', form.ListValue, 'fps', _('Frame rate'));
 		[ '5', '8', '10', '15', '18', '20', '30', '60' ].forEach(function(fps) {

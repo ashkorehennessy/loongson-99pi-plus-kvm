@@ -14,6 +14,7 @@ USB HID 固件作为备选后端。
 ## 功能
 
 - 浏览器内显示 uStreamer MJPEG 画面
+- MS2109 HDMI 音频采集，浏览器按需播放且无人收听时保持空闲
 - CH9329 键盘、绝对鼠标、按键和滚轮
 - BIOS、GRUB、rEFInd 等操作系统启动前环境可用
 - Ctrl+Alt+Del、Alt+F4、Win、F1–F12 等远程快捷键
@@ -83,8 +84,8 @@ LuCI       ---> Applications ---> luci-app-loongson-kvm
 
 ```sh
 apk add --allow-untrusted \
-  /tmp/loongson-kvm-0.1.0-r20.apk \
-  /tmp/luci-app-loongson-kvm-0.1.0-r3.apk
+  /tmp/loongson-kvm-0.2.0-r1.apk \
+  /tmp/luci-app-loongson-kvm-0.2.0-r1.apk
 
 /etc/init.d/kvm enable
 /etc/init.d/kvm-video enable
@@ -96,8 +97,27 @@ apk add --allow-untrusted \
 
 - `8080/tcp`：Web UI 和 MJPEG
 - `8081/tcp`：键鼠 WebSocket
+- `8082/tcp`：PCM 音频 WebSocket
 
 LuCI 入口位于“服务 → KVM”。
+
+## HDMI 音频
+
+MS2109 同时提供 UVC 视频和 USB Audio Class 音频接口。专用内核需要启用：
+
+```text
+CONFIG_SND=y
+CONFIG_SND_PCM=y
+CONFIG_SND_USB_AUDIO=y
+```
+
+默认通过原生 ALSA 设备 `hw:CARD=U0x345f0x2109,DEV=0` 读取 48 kHz、
+16-bit HDMI PCM，并在网页端按“开启声音”
+后才开始采集。单声道约占 768 kbit/s，双声道约占 1.536 Mbit/s；可在 LuCI
+的“音频”页切换。使用 ALSA card ID 而不是 `card0`，因此声卡编号变化不会选错设备。
+为兼容“定制 6.9 内核 + ImmortalWrt 用户空间”，核心 APK 私有携带 `libasound`
+及直接访问硬件 PCM 所需的最小 ALSA 配置，
+不会依赖或安装 ImmortalWrt 构建出的其他内核版本的 `kmod-sound-core`。
 
 ## ttyS0 控制台共存
 
@@ -113,7 +133,7 @@ dmesg -n 1
 
 ## 安全边界
 
-当前项目面向可信局域网或私有组网，没有应用层登录认证。不要把 8080 和 8081
+当前项目面向可信局域网或私有组网，没有应用层登录认证。不要把 8080、8081 和 8082
 直接映射到公网；接入 EasyTier、WireGuard 等网络时，应使用强密钥和防火墙限制
 可访问节点。
 
@@ -131,6 +151,7 @@ OpenAI Codex `<codex@openai.com>`
 ## 许可证
 
 - `kvm/`、`firmware/` 和 `tools/`：GPL-2.0-only
+- APK 私有携带的 alsa-lib：LGPL-2.1-or-later
 - `luci-app-loongson-kvm/`：Apache-2.0
 
 完整文本见 `LICENSES/`。

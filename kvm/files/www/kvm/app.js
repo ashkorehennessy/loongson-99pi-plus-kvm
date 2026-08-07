@@ -12,6 +12,8 @@ const releaseAll = document.getElementById('release-all');
 const shortcutStatus = document.getElementById('shortcut-status');
 const videoPresets = document.getElementById('video-presets');
 const profileStatus = document.getElementById('profile-status');
+const audioToggle = document.getElementById('audio-toggle');
+const audioStatus = document.getElementById('audio-status');
 
 const MAGIC0 = 0xa5;
 const MAGIC1 = 0x5a;
@@ -39,6 +41,118 @@ let shortcutTimer = 0;
 let shortcutStatusTimer = 0;
 let streamRetryTimer = 0;
 let profileStatusTimer = 0;
+let audioSocket = null;
+let audioContext = null;
+let audioWanted = false;
+let audioNextTime = 0;
+let audioRetryTimer = 0;
+
+function stopAudio() {
+  audioWanted = false;
+  clearTimeout(audioRetryTimer);
+  if (audioSocket) {
+    const ws = audioSocket;
+    audioSocket = null;
+    ws.close();
+  }
+  if (audioContext) {
+    audioContext.close();
+    audioContext = null;
+  }
+  audioNextTime = 0;
+  audioToggle.textContent = '开启声音';
+  audioToggle.classList.remove('active');
+  audioToggle.setAttribute('aria-pressed', 'false');
+  audioStatus.textContent = '';
+}
+
+function playAudioPacket(data) {
+  if (!audioContext || data.byteLength <= 12)
+    return;
+
+  const view = new DataView(data);
+  if (view.getUint8(0) !== 0x4b || view.getUint8(1) !== 0x56 ||
+      view.getUint8(2) !== 0x41 || view.getUint8(3) !== 0x31)
+    return;
+
+  const sampleRate = view.getUint32(4, true);
+  const channels = view.getUint8(8);
+  const bits = view.getUint8(9);
+  if (!sampleRate || (channels !== 1 && channels !== 2) || bits !== 16)
+    return;
+
+  const frames = Math.floor((data.byteLength - 12) / (2 * channels));
+  if (!frames)
+    return;
+  const buffer = audioContext.createBuffer(channels, frames, sampleRate);
+  for (let channel = 0; channel < channels; channel++) {
+    const output = buffer.getChannelData(channel);
+    for (let frameIndex = 0; frameIndex < frames; frameIndex++) {
+      const offset = 12 + (frameIndex * channels + channel) * 2;
+      output[frameIndex] = view.getInt16(offset, true) / 32768;
+    }
+  }
+
+  const now = audioContext.currentTime;
+  if (audioNextTime < now + 0.04 || audioNextTime > now + 0.35)
+    audioNextTime = now + 0.08;
+  const source = audioContext.createBufferSource();
+  source.buffer = buffer;
+  source.connect(audioContext.destination);
+  source.start(audioNextTime);
+  audioNextTime += frames / sampleRate;
+}
+
+function connectAudio() {
+  if (!audioWanted)
+    return;
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(`${scheme}://${location.hostname}:8082/`,
+                           'kvm-audio-v1');
+  audioSocket = ws;
+  ws.binaryType = 'arraybuffer';
+  audioStatus.textContent = '声音连接中…';
+
+  ws.onopen = () => {
+    if (audioSocket !== ws) return;
+    audioStatus.textContent = '声音已开启';
+    audioToggle.textContent = '关闭声音';
+    audioToggle.classList.add('active');
+  };
+  ws.onmessage = (event) => {
+    if (audioSocket === ws && event.data instanceof ArrayBuffer)
+      playAudioPacket(event.data);
+  };
+  ws.onerror = () => {
+    if (audioSocket === ws) audioStatus.textContent = '声音连接错误';
+  };
+  ws.onclose = () => {
+    if (audioSocket !== ws) return;
+    audioSocket = null;
+    audioNextTime = 0;
+    if (audioWanted) {
+      audioStatus.textContent = '声音已断开，正在重连…';
+      audioRetryTimer = setTimeout(connectAudio, 1500);
+    }
+  };
+}
+
+audioToggle.addEventListener('click', async () => {
+  if (audioWanted) {
+    stopAudio();
+    return;
+  }
+  try {
+    audioContext = new AudioContext({ latencyHint: 'interactive' });
+    await audioContext.resume();
+    audioWanted = true;
+    audioToggle.setAttribute('aria-pressed', 'true');
+    connectAudio();
+  } catch (error) {
+    stopAudio();
+    audioStatus.textContent = `无法开启声音：${error.message}`;
+  }
+});
 
 function crc16(data, start, length) {
   let crc = 0xffff;

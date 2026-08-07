@@ -48,6 +48,17 @@ h1 { margin: 0; font-size: 1.1rem; }
   font-size: .8rem;
 }
 
+#audio-status {
+  min-height: 1.2em;
+  color: #aaa;
+  font-size: .75rem;
+}
+
+#audio-toggle.active {
+  border-color: #3b8f4b;
+  color: #7ee787;
+}
+
 button {
   border: 1px solid #555;
   border-radius: 6px;
