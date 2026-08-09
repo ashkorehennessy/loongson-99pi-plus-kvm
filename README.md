@@ -22,9 +22,11 @@ USB HID 固件作为备选后端。
 - 按真实视频区域换算绝对鼠标坐标，忽略 letterbox 黑边
 - 静态画面相同帧丢弃
 - 三个一键视频预设：720p20、720p15、1080p8
+- GPIO 模拟电源键，支持短按开关机和二次确认的长按强制关机
 - LuCI 配置、状态显示和服务重启
 - 视频与键鼠服务分离，切换预设不会中断控制通道
 - 采集卡冷启动未就绪或重新插入后，视频服务会持续重试并自动恢复
+- 最后一个 KVM 客户端离开后按配置休眠采集，重新打开页面自动唤醒
 
 ## 目录
 
@@ -49,6 +51,9 @@ USB HID 固件作为备选后端。
 CH9329 USB    ─── 被控电脑
 MS2109 USB    ─── 99Pi USB Host
 MS2109 HDMI   ─── 被控电脑 HDMI 输出
+99Pi GPIO 66  ─── 继电器模块 IN（默认高电平触发）
+99Pi 3.3V/GND ─── 继电器模块 DC+/DC-
+继电器 COM/NO ─── 并联主板 PWR_SW 两针
 ```
 
 UART 使用 `115200 8N1`。久久派 ttyS0 的 RX 路径不可靠，因此默认启用盲发，
@@ -57,6 +62,10 @@ UART 使用 `115200 8N1`。久久派 ttyS0 的 RX 路径不可靠，因此默认
 ```sh
 python3 tools/ch9329-config.py /dev/ttyUSB0 --current-baud 9600 --baud 115200
 ```
+
+电源控制默认使用已经在久久派 Plus 上验证过的 sysfs GPIO 66，短按 400 ms、
+长按 5 s。继电器应使用常开触点 `COM + NO`；可在 LuCI 的“电源”页修改 GPIO、
+有效电平和按压时长。连接主板前应先观察模块指示灯或测量触点，确认启动时保持释放。
 
 ## 加入 ImmortalWrt 源码树
 
@@ -84,8 +93,8 @@ LuCI       ---> Applications ---> luci-app-loongson-kvm
 
 ```sh
 apk add --allow-untrusted \
-  /tmp/loongson-kvm-0.2.0-r1.apk \
-  /tmp/luci-app-loongson-kvm-0.2.0-r1.apk
+  /tmp/loongson-kvm-0.3.0-r1.apk \
+  /tmp/luci-app-loongson-kvm-0.3.0-r1.apk
 
 /etc/init.d/kvm enable
 /etc/init.d/kvm-video enable
@@ -93,13 +102,25 @@ apk add --allow-untrusted \
 /etc/init.d/kvm-video restart
 ```
 
+KVM 页面由系统自带的 uHTTPd 提供，入口为：
+
+```text
+http://设备地址/kvm/
+```
+
 默认端口：
 
-- `8080/tcp`：Web UI 和 MJPEG
+- `80/tcp`：uHTTPd 提供的常驻 KVM 入口（`/kvm/`）
+- `8080/tcp`：按需启动的 MJPEG
 - `8081/tcp`：键鼠 WebSocket
 - `8082/tcp`：PCM 音频 WebSocket
 
 LuCI 入口位于“服务 → KVM”。
+
+默认在最后一个控制客户端断开 300 秒后停止 uStreamer，使 MS2109 退出采集状态；
+再次打开 `/kvm/` 会通过控制 WebSocket 自动唤醒视频。休眠会被被控电脑视为 HDMI
+显示器拔出，可在 LuCI 关闭“空闲时休眠视频”以保持 EDID/显示器常驻。KVM 页面在线
+期间不会休眠；页面连接后电源按钮还会等待 3 秒，避免电脑启动早于 HDMI 就绪。
 
 ## HDMI 音频
 

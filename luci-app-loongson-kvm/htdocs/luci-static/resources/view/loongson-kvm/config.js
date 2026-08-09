@@ -31,7 +31,7 @@ function getServiceStatus() {
 		return {
 			daemon: instances?.daemon?.running === true,
 			streamer: videoInstances?.ustreamer?.running === true,
-			audio: videoInstances?.audio?.running === true
+			audio: instances?.audio?.running === true
 		};
 	});
 }
@@ -44,11 +44,8 @@ function statusBadge(label, running) {
 	}, [ E('strong', {}, [ label + ': ' + (running ? _('RUNNING') : _('NOT RUNNING')) ]) ]);
 }
 
-function streamUrl(port) {
-	let hostname = window.location.hostname;
-	if (hostname.includes(':') && !hostname.startsWith('['))
-		hostname = '[' + hostname + ']';
-	return 'http://' + hostname + ':' + port + '/';
+function kvmUrl(port) {
+	return window.location.origin + '/kvm/?stream_port=' + encodeURIComponent(port);
 }
 
 return view.extend({
@@ -102,7 +99,7 @@ return view.extend({
 				E('p', {}, [
 					E('a', {
 						'class': 'btn cbi-button cbi-button-apply',
-						'href': streamUrl(streamPort),
+						'href': kvmUrl(streamPort),
 						'target': '_blank',
 						'rel': 'noreferrer noopener'
 					}, [ _('Open KVM') ]),
@@ -116,6 +113,7 @@ return view.extend({
 		s.tab('video', _('Video'));
 		s.tab('audio', _('Audio'));
 		s.tab('control', _('Keyboard & Mouse'));
+		s.tab('power', _('Power'));
 		s.tab('network', _('Network'));
 
 		o = s.taboption('video', form.ListValue, 'resolution', _('Resolution'),
@@ -175,6 +173,17 @@ return view.extend({
 		o.placeholder = '30';
 		o.rmempty = false;
 
+		o = s.taboption('video', form.Flag, 'video_idle_stop', _('Sleep video when idle'),
+			_('Stop uStreamer after the last KVM client disconnects. Opening the KVM page wakes it automatically; HDMI will appear as hot-plugged.'));
+		o.default = o.enabled;
+		o.rmempty = false;
+
+		o = s.taboption('video', form.Value, 'video_idle_timeout', _('Video idle timeout'));
+		o.default = '300';
+		o.datatype = 'range(30,86400)';
+		o.rmempty = false;
+		o.depends('video_idle_stop', '1');
+
 		o = s.taboption('control', form.ListValue, 'backend', _('Serial HID backend'));
 		o.value('ch9329', 'CH9329');
 		o.value('esp32', 'ESP32-S3');
@@ -190,6 +199,36 @@ return view.extend({
 			_('Do not depend on UART replies. Keep enabled for TX-only CH9329 wiring.'));
 		o.default = o.enabled;
 		o.rmempty = false;
+
+		o = s.taboption('power', form.Flag, 'power_enabled', _('Enable power control'),
+			_('Drive a GPIO to simulate the computer power button.'));
+		o.default = o.enabled;
+		o.rmempty = false;
+
+		o = s.taboption('power', form.Value, 'power_gpio', _('GPIO number'),
+			_('Global sysfs GPIO number. GPIO 66 is the tested default on this 99Pi Plus.'));
+		o.default = '66';
+		o.datatype = 'uinteger';
+		o.rmempty = false;
+		o.depends('power_enabled', '1');
+
+		o = s.taboption('power', form.Flag, 'power_active_low', _('Active-low output'),
+			_('Enable only when the connected relay module is triggered by a low input level.'));
+		o.default = o.disabled;
+		o.rmempty = false;
+		o.depends('power_enabled', '1');
+
+		o = s.taboption('power', form.Value, 'power_short_ms', _('Short press duration'));
+		o.default = '400';
+		o.datatype = 'range(100,2000)';
+		o.rmempty = false;
+		o.depends('power_enabled', '1');
+
+		o = s.taboption('power', form.Value, 'power_long_ms', _('Forced-off duration'));
+		o.default = '5000';
+		o.datatype = 'range(2000,10000)';
+		o.rmempty = false;
+		o.depends('power_enabled', '1');
 
 		o = s.taboption('network', form.Value, 'stream_host', _('Video listen address'));
 		o.default = '0.0.0.0';

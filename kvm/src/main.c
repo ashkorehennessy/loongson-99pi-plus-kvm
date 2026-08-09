@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <syslog.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -20,6 +21,8 @@
 
 #define KVM_DEFAULT_SERIAL "/dev/ttyS0"
 #define KVM_DEFAULT_PORT   8081
+#define KVM_DEFAULT_POWER_SHORT_MS 400
+#define KVM_DEFAULT_POWER_LONG_MS  5000
 
 #define CH9329_HEAD0       0x57
 #define CH9329_HEAD1       0xAB
@@ -66,6 +69,15 @@ struct daemon_state {
     uint16_t mouse_y;
     uint8_t mouse_buttons;
     uint64_t last_profile_change_ms;
+    int power_gpio;
+    int power_gpio_fd;
+    int power_gpio_exported;
+    int power_active_low;
+    unsigned int power_short_ms;
+    unsigned int power_long_ms;
+    uint64_t power_busy_until_ms;
+    unsigned int video_idle_seconds;
+    volatile sig_atomic_t video_idle_pid;
 };
 
 static struct daemon_state *g_state;
@@ -80,6 +92,19 @@ static void handle_signal(int signal_number)
      * in its poll loop. Wake it so procd can stop us without SIGKILL. */
     if (g_state && g_state->context)
         lws_cancel_service(g_state->context);
+}
+
+static void handle_sigchld(int signal_number)
+{
+    int saved_errno = errno;
+    pid_t child;
+
+    (void)signal_number;
+    while ((child = waitpid(-1, NULL, WNOHANG)) > 0) {
+        if (g_state && g_state->video_idle_pid == child)
+            g_state->video_idle_pid = 0;
+    }
+    errno = saved_errno;
 }
 
 static int install_signal_handlers(void)
@@ -97,8 +122,8 @@ static int install_signal_handlers(void)
 
     memset(&child_action, 0, sizeof(child_action));
     sigemptyset(&child_action.sa_mask);
-    child_action.sa_handler = SIG_IGN;
-    child_action.sa_flags = SA_NOCLDWAIT;
+    child_action.sa_handler = handle_sigchld;
+    child_action.sa_flags = SA_RESTART | SA_NOCLDSTOP;
     if (sigaction(SIGCHLD, &child_action, NULL) < 0)
         return -1;
 
@@ -356,6 +381,230 @@ static uint64_t monotonic_ms(void)
            (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
+static int write_text_file(const char *path, const char *text)
+{
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    size_t length = strlen(text);
+    ssize_t written;
+
+    if (fd < 0)
+        return -1;
+    do {
+        written = write(fd, text, length);
+    } while (written < 0 && errno == EINTR);
+    close(fd);
+    return written == (ssize_t)length ? 0 : -1;
+}
+
+static int power_gpio_set(int active)
+{
+    const char value = active ? '1' : '0';
+    ssize_t written;
+
+    if (!g_state || g_state->power_gpio_fd < 0) {
+        errno = ENODEV;
+        return -1;
+    }
+    if (lseek(g_state->power_gpio_fd, 0, SEEK_SET) < 0)
+        return -1;
+    do {
+        written = write(g_state->power_gpio_fd, &value, 1);
+    } while (written < 0 && errno == EINTR);
+    return written == 1 ? 0 : -1;
+}
+
+static void close_child_fds_except(int keep_fd)
+{
+    long maximum = sysconf(_SC_OPEN_MAX);
+
+    if (maximum < 0 || maximum > 4096)
+        maximum = 4096;
+    for (int fd = 3; fd < maximum; fd++) {
+        if (fd != keep_fd)
+            close(fd);
+    }
+}
+
+static int power_gpio_init(void)
+{
+    char path[PATH_MAX];
+    char number[24];
+    const char *initial_direction;
+    int export_fd;
+    ssize_t written;
+
+    if (g_state->power_gpio < 0)
+        return 0;
+
+    snprintf(number, sizeof(number), "%d", g_state->power_gpio);
+    export_fd = open("/sys/class/gpio/export", O_WRONLY | O_CLOEXEC);
+    if (export_fd < 0)
+        return -1;
+    written = write(export_fd, number, strlen(number));
+    if (written == (ssize_t)strlen(number))
+        g_state->power_gpio_exported = 1;
+    else if (written < 0 && errno != EBUSY) {
+        close(export_fd);
+        return -1;
+    }
+    close(export_fd);
+
+    snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/direction",
+             g_state->power_gpio);
+    for (int retry = 0; retry < 20 && access(path, F_OK) < 0; retry++)
+        usleep(10000);
+
+    snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/active_low",
+             g_state->power_gpio);
+    if (write_text_file(path, g_state->power_active_low ? "1" : "0") < 0)
+        return -1;
+
+    /* Set the inactive raw level atomically with output direction to avoid a
+     * power-button pulse while the daemon starts. */
+    initial_direction = g_state->power_active_low ? "high" : "low";
+    snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/direction",
+             g_state->power_gpio);
+    if (write_text_file(path, initial_direction) < 0)
+        return -1;
+
+    snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/value",
+             g_state->power_gpio);
+    g_state->power_gpio_fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (g_state->power_gpio_fd < 0)
+        return -1;
+    return power_gpio_set(0);
+}
+
+static void power_gpio_close(void)
+{
+    char number[24];
+
+    if (!g_state)
+        return;
+    if (g_state->power_gpio_fd >= 0) {
+        power_gpio_set(0);
+        close(g_state->power_gpio_fd);
+        g_state->power_gpio_fd = -1;
+    }
+    if (g_state->power_gpio_exported) {
+        snprintf(number, sizeof(number), "%d", g_state->power_gpio);
+        write_text_file("/sys/class/gpio/unexport", number);
+        g_state->power_gpio_exported = 0;
+    }
+}
+
+static int schedule_power_action(uint8_t action)
+{
+    uint64_t now = monotonic_ms();
+    unsigned int duration_ms;
+    pid_t child;
+
+    if (g_state->power_gpio_fd < 0)
+        return -1;
+    if (action == KVM_POWER_SHORT_PRESS)
+        duration_ms = g_state->power_short_ms;
+    else if (action == KVM_POWER_LONG_PRESS)
+        duration_ms = g_state->power_long_ms;
+    else
+        return -1;
+    if (now && g_state->power_busy_until_ms &&
+        now < g_state->power_busy_until_ms)
+        return -1;
+
+    if (power_gpio_set(1) < 0) {
+        syslog(LOG_WARNING, "cannot activate power GPIO %d: %s",
+               g_state->power_gpio, strerror(errno));
+        return -1;
+    }
+    child = fork();
+    if (child < 0) {
+        power_gpio_set(0);
+        syslog(LOG_WARNING, "cannot schedule power pulse: %s",
+               strerror(errno));
+        return -1;
+    }
+    if (child == 0) {
+        close_child_fds_except(g_state->power_gpio_fd);
+        usleep(duration_ms * 1000U);
+        power_gpio_set(0);
+        _exit(0);
+    }
+
+    g_state->power_busy_until_ms = now + duration_ms + 250;
+    syslog(LOG_NOTICE, "%s power button press on GPIO %d (%u ms)",
+           action == KVM_POWER_SHORT_PRESS ? "short" : "long",
+           g_state->power_gpio, duration_ms);
+    return 0;
+}
+
+static void run_video_action(const char *action)
+{
+    pid_t child = fork();
+
+    if (child < 0) {
+        syslog(LOG_WARNING, "cannot run kvm-video %s: %s", action,
+               strerror(errno));
+        return;
+    }
+    if (child == 0) {
+        close_child_fds_except(-1);
+        /* If an idle-stop helper has just reached its deadline, give procd a
+         * moment to finish that stop before requesting start. */
+        if (!strcmp(action, "start"))
+            usleep(200000);
+        execl("/etc/init.d/kvm-video", "kvm-video", action, (char *)NULL);
+        _exit(127);
+    }
+}
+
+static void cancel_video_idle_stop(void)
+{
+    pid_t child = (pid_t)g_state->video_idle_pid;
+
+    g_state->video_idle_pid = 0;
+    if (child > 0)
+        kill(child, SIGTERM);
+}
+
+static void schedule_video_idle_stop(void)
+{
+    pid_t child;
+    struct timespec delay;
+
+    if (!g_state->video_idle_seconds)
+        return;
+    cancel_video_idle_stop();
+
+    child = fork();
+    if (child < 0) {
+        syslog(LOG_WARNING, "cannot schedule video idle stop: %s",
+               strerror(errno));
+        return;
+    }
+    if (child == 0) {
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        close_child_fds_except(-1);
+        delay.tv_sec = g_state->video_idle_seconds;
+        delay.tv_nsec = 0;
+        while (nanosleep(&delay, &delay) < 0 && errno == EINTR)
+            ;
+        execl("/etc/init.d/kvm-video", "kvm-video", "stop",
+              (char *)NULL);
+        _exit(127);
+    }
+
+    g_state->video_idle_pid = child;
+    syslog(LOG_INFO, "video will stop after %u idle seconds",
+           g_state->video_idle_seconds);
+}
+
+static void wake_video(void)
+{
+    cancel_video_idle_stop();
+    run_video_action("start");
+}
+
 static void send_release_all(void)
 {
     uint8_t frame[KVM_PROTO_MAX_FRAME];
@@ -429,6 +678,10 @@ static int valid_client_command(const uint8_t *frame)
         return payload_len == 0;
     case KVM_MSG_VIDEO_PROFILE:
         return payload_len == 1;
+    case KVM_MSG_POWER:
+        return payload_len == 1 &&
+               (kvm_proto_payload(frame)[0] == KVM_POWER_SHORT_PRESS ||
+                kvm_proto_payload(frame)[0] == KVM_POWER_LONG_PRESS);
     default:
         return 0;
     }
@@ -541,6 +794,8 @@ static void watchdog_controller(void)
         syslog(LOG_INFO, "transferred control to another client");
         break;
     }
+    if (!g_state->controller)
+        schedule_video_idle_stop();
 }
 
 static int schedule_video_profile(uint8_t profile)
@@ -562,6 +817,7 @@ static int schedule_video_profile(uint8_t profile)
         return -1;
     }
     if (child == 0) {
+        close_child_fds_except(-1);
         argument[0] = (char)('0' + profile);
         argument[1] = '\0';
         execl("/usr/sbin/kvm-video-profile", "kvm-video-profile",
@@ -595,6 +851,7 @@ static int callback_kvm(struct lws *wsi, enum lws_callback_reasons reason,
         client->controller = 1;
         add_client(client);
         g_state->controller = client;
+        wake_video();
         return 0;
 
     case LWS_CALLBACK_RECEIVE:
@@ -620,6 +877,12 @@ static int callback_kvm(struct lws *wsi, enum lws_callback_reasons reason,
 
         if (command_type == KVM_MSG_VIDEO_PROFILE) {
             int result = schedule_video_profile(kvm_proto_payload(in)[0]);
+            queue_ack(client, kvm_proto_seq(in), result == 0 ? 0 : 1);
+            return 0;
+        }
+
+        if (command_type == KVM_MSG_POWER) {
+            int result = schedule_power_action(kvm_proto_payload(in)[0]);
             queue_ack(client, kvm_proto_seq(in), result == 0 ? 0 : 1);
             return 0;
         }
@@ -670,6 +933,8 @@ static int callback_kvm(struct lws *wsi, enum lws_callback_reasons reason,
         if (client->controller)
             send_release_all();
         remove_client(client);
+        if (!g_state->clients)
+            schedule_video_idle_stop();
         return 0;
 
     default:
@@ -699,7 +964,9 @@ static void print_usage(const char *program)
 {
     fprintf(stderr,
             "Usage: %s [-d serial] [-p websocket-port] "
-            "[-e ch9329|esp32] [-b]\n", program);
+            "[-e ch9329|esp32] [-b] [-g gpio] [-a 0|1] "
+            "[-s short-ms] [-l long-ms] [-i video-idle-seconds]\n",
+            program);
 }
 
 int main(int argc, char **argv)
@@ -712,8 +979,12 @@ int main(int argc, char **argv)
     memset(&state, 0, sizeof(state));
     state.websocket_port = KVM_DEFAULT_PORT;
     state.backend = SERIAL_BACKEND_CH9329;
+    state.power_gpio = -1;
+    state.power_gpio_fd = -1;
+    state.power_short_ms = KVM_DEFAULT_POWER_SHORT_MS;
+    state.power_long_ms = KVM_DEFAULT_POWER_LONG_MS;
 
-    while ((option = getopt(argc, argv, "d:p:e:bh")) != -1) {
+    while ((option = getopt(argc, argv, "d:p:e:bg:a:s:l:i:h")) != -1) {
         switch (option) {
         case 'd':
             serial_path = optarg;
@@ -734,6 +1005,21 @@ int main(int argc, char **argv)
         case 'b':
             state.blind_serial = 1;
             break;
+        case 'g':
+            state.power_gpio = atoi(optarg);
+            break;
+        case 'a':
+            state.power_active_low = atoi(optarg) ? 1 : 0;
+            break;
+        case 's':
+            state.power_short_ms = (unsigned int)atoi(optarg);
+            break;
+        case 'l':
+            state.power_long_ms = (unsigned int)atoi(optarg);
+            break;
+        case 'i':
+            state.video_idle_seconds = (unsigned int)atoi(optarg);
+            break;
         case 'h':
         default:
             print_usage(argv[0]);
@@ -743,6 +1029,17 @@ int main(int argc, char **argv)
 
     if (state.websocket_port < 1 || state.websocket_port > 65535) {
         fprintf(stderr, "invalid websocket port\n");
+        return 2;
+    }
+    if (state.power_gpio < -1 || state.power_short_ms < 100 ||
+        state.power_short_ms > 2000 || state.power_long_ms < 2000 ||
+        state.power_long_ms > 10000) {
+        fprintf(stderr, "invalid power GPIO configuration\n");
+        return 2;
+    }
+    if (state.video_idle_seconds &&
+        (state.video_idle_seconds < 30 || state.video_idle_seconds > 86400)) {
+        fprintf(stderr, "video idle timeout must be 30..86400 seconds\n");
         return 2;
     }
 
@@ -758,6 +1055,13 @@ int main(int argc, char **argv)
         return 1;
 
     g_state = &state;
+    if (power_gpio_init() < 0) {
+        syslog(LOG_ERR, "cannot initialize power GPIO %d: %s",
+               state.power_gpio, strerror(errno));
+        power_gpio_close();
+        close(state.serial_fd);
+        return 1;
+    }
     memset(&info, 0, sizeof(info));
     info.port = state.websocket_port;
     info.protocols = protocols;
@@ -766,16 +1070,20 @@ int main(int argc, char **argv)
     state.context = lws_create_context(&info);
     if (!state.context) {
         syslog(LOG_ERR, "cannot create websocket context");
+        power_gpio_close();
         close(state.serial_fd);
         return 1;
     }
 
     lws_set_log_level(LLL_ERR | LLL_WARN, NULL);
     syslog(LOG_INFO,
-           "started on %s and websocket port %d (backend=%s, blind=%d)",
+           "started on %s and websocket port %d "
+           "(backend=%s, blind=%d, power_gpio=%d, video_idle=%u)",
            serial_path, state.websocket_port,
            state.backend == SERIAL_BACKEND_CH9329 ? "ch9329" : "esp32",
-           state.blind_serial);
+           state.blind_serial, state.power_gpio, state.video_idle_seconds);
+
+    schedule_video_idle_stop();
 
     while (g_running) {
         if (lws_service(state.context, 0) < 0) {
@@ -798,6 +1106,8 @@ int main(int argc, char **argv)
     }
 
     lws_context_destroy(state.context);
+    cancel_video_idle_stop();
+    power_gpio_close();
     close(state.serial_fd);
     closelog();
     return 0;

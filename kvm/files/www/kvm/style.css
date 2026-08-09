@@ -71,6 +71,7 @@ button:not(:disabled) { cursor: pointer; }
 button:disabled { cursor: not-allowed; opacity: .55; }
 
 #video-presets,
+#power-control,
 #shortcut-bar {
   display: flex;
   flex-direction: column;
@@ -90,7 +91,16 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 #shortcut-bar button { font-size: .82rem; }
 
 #video-presets > button,
+#power-control > button,
 #shortcut-bar > button { width: 100%; }
+
+#power-long { color: #ffb4ad; }
+
+#power-status {
+  min-height: 1.2em;
+  color: #7ee787;
+  font-size: .8rem;
+}
 
 #profile-status {
   min-height: 1.2em;
@@ -161,7 +171,7 @@ footer {
     padding: 4px;
   }
   header { padding: 7px; }
-  #video-presets, #shortcut-bar { padding: 6px; }
-  #video-presets button, #shortcut-bar button, #special-key { font-size: .72rem; }
+  #video-presets, #power-control, #shortcut-bar { padding: 6px; }
+  #video-presets button, #power-control button, #shortcut-bar button, #special-key { font-size: .72rem; }
   footer { font-size: .7rem; }
 }

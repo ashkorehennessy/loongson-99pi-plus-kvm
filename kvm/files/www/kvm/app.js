@@ -14,6 +14,9 @@ const videoPresets = document.getElementById('video-presets');
 const profileStatus = document.getElementById('profile-status');
 const audioToggle = document.getElementById('audio-toggle');
 const audioStatus = document.getElementById('audio-status');
+const powerShort = document.getElementById('power-short');
+const powerLong = document.getElementById('power-long');
+const powerStatus = document.getElementById('power-status');
 
 const MAGIC0 = 0xa5;
 const MAGIC1 = 0x5a;
@@ -26,6 +29,7 @@ const MSG_MOUSE_ABS = 0x04;
 const MSG_HELLO = 0x10;
 const MSG_PING = 0x11;
 const MSG_VIDEO_PROFILE = 0x12;
+const MSG_POWER = 0x13;
 const KEY_PRESS = 0x01;
 const KEY_RELEASE = 0x02;
 
@@ -46,6 +50,57 @@ let audioContext = null;
 let audioWanted = false;
 let audioNextTime = 0;
 let audioRetryTimer = 0;
+let powerStatusTimer = 0;
+let powerWakeTimer = 0;
+const requestedStreamPort = Number(new URLSearchParams(location.search)
+  .get('stream_port'));
+const streamPort = Number.isInteger(requestedStreamPort) &&
+  requestedStreamPort > 0 && requestedStreamPort <= 65535
+  ? requestedStreamPort : 8080;
+
+function streamOrigin() {
+  let hostname = location.hostname;
+  if (hostname.includes(':') && !hostname.startsWith('['))
+    hostname = `[${hostname}]`;
+  return `http://${hostname}:${streamPort}`;
+}
+
+function beginVideoWakeDelay() {
+  clearTimeout(powerWakeTimer);
+  powerShort.disabled = true;
+  powerLong.disabled = true;
+  powerStatus.textContent = '正在唤醒视频和 HDMI…';
+  powerWakeTimer = setTimeout(() => {
+    powerShort.disabled = false;
+    powerLong.disabled = false;
+    powerStatus.textContent = '';
+  }, 3000);
+}
+
+function requestPowerAction(action, label) {
+  if (!send(MSG_POWER, [action])) {
+    powerStatus.textContent = '控制通道未连接';
+    return;
+  }
+  powerShort.disabled = true;
+  powerLong.disabled = true;
+  powerStatus.textContent = `已请求${label}`;
+  clearTimeout(powerStatusTimer);
+  powerStatusTimer = setTimeout(() => {
+    powerShort.disabled = false;
+    powerLong.disabled = false;
+    powerStatus.textContent = '';
+  }, action === 2 ? 5500 : 1000);
+}
+
+powerShort.addEventListener('click', () => {
+  requestPowerAction(1, '短按电源键');
+});
+
+powerLong.addEventListener('click', () => {
+  if (window.confirm('长按电源键将强制关闭电脑，未保存的数据可能丢失。确定继续吗？'))
+    requestPowerAction(2, '强制关机');
+});
 
 function stopAudio() {
   audioWanted = false;
@@ -198,7 +253,7 @@ function loadStream(delay = 0) {
   streamRetryTimer = setTimeout(() => {
     if (!socket || socket.readyState !== WebSocket.OPEN)
       return;
-    screen.src = `${location.origin}/stream?advance_headers=1&dual_final_frames=1&client=${Date.now()}`;
+    screen.src = `${streamOrigin()}/stream?advance_headers=1&dual_final_frames=1&client=${Date.now()}`;
   }, delay);
 }
 
@@ -213,6 +268,7 @@ function connect() {
     setStatus('控制通道已连接', true);
     hint.hidden = true;
     send(MSG_HELLO);
+    beginVideoWakeDelay();
     loadStream();
   };
 
@@ -228,6 +284,9 @@ function connect() {
     pendingMouseY = 0;
     pendingMouseWheel = 0;
     mouseDirty = false;
+    clearTimeout(powerWakeTimer);
+    powerShort.disabled = true;
+    powerLong.disabled = true;
     setTimeout(connect, 1500);
   };
 

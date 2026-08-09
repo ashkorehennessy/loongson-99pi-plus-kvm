@@ -24,6 +24,12 @@
         <button type="button" data-profile="3">清晰 · 1080p8</button>
         <span id="profile-status" role="status" aria-live="polite"></span>
       </section>
+      <section id="power-control" aria-label="电源控制">
+        <span class="panel-title">电源控制</span>
+        <button id="power-short" type="button" disabled>按下电源键</button>
+        <button id="power-long" type="button" disabled>强制关机（长按）</button>
+        <span id="power-status" role="status" aria-live="polite"></span>
+      </section>
       <section id="shortcut-bar" aria-label="远程快捷键">
         <span class="panel-title">快捷键</span>
         <button type="button" data-mods="5" data-usage="76">Ctrl+Alt+Del</button>
@@ -45,6 +51,6 @@
       <img id="screen" alt="远程屏幕" draggable="false">
     </section>
   </main>
-  <script src="app.js?v=18"></script>
+  <script src="app.js?v=20"></script>
 </body>
 </html>

@@ -10,12 +10,43 @@ start_service() {
 	config_get backend main backend ch9329
 	config_get_bool blind main blind 1
 	config_get websocket_port main websocket_port 8081
+	config_get_bool power_enabled main power_enabled 1
+	config_get power_gpio main power_gpio 66
+	config_get_bool power_active_low main power_active_low 0
+	config_get power_short_ms main power_short_ms 400
+	config_get power_long_ms main power_long_ms 5000
+	config_get_bool video_idle_stop main video_idle_stop 1
+	config_get video_idle_timeout main video_idle_timeout 300
 	procd_open_instance daemon
 	procd_set_param command /usr/sbin/kvm-daemon \
 		-d "$serial" -p "$websocket_port" -e "$backend"
 	[ "$blind" -ne 0 ] && procd_append_param command -b
+	[ "$power_enabled" -ne 0 ] && procd_append_param command \
+		-g "$power_gpio" -a "$power_active_low" \
+		-s "$power_short_ms" -l "$power_long_ms"
+	[ "$video_idle_stop" -ne 0 ] && \
+		procd_append_param command -i "$video_idle_timeout"
 	procd_set_param respawn 3600 5 5
 	procd_close_instance
+
+	config_get_bool audio_enabled main audio_enabled 1
+	config_get audio_device main audio_device 'hw:CARD=U0x345f0x2109,DEV=0'
+	[ "$audio_device" = '/dev/dsp' ] && \
+		audio_device='hw:CARD=U0x345f0x2109,DEV=0'
+	config_get audio_port main audio_port 8082
+	config_get audio_rate main audio_rate 48000
+	config_get audio_channels main audio_channels 1
+	if [ "$audio_enabled" -ne 0 ]; then
+		procd_open_instance audio
+		procd_set_param command /usr/sbin/kvm-audio \
+			-d "$audio_device" -p "$audio_port" \
+			-r "$audio_rate" -c "$audio_channels"
+		procd_set_param env ALSA_CONFIG_PATH=/usr/lib/kvm/alsa.conf
+		procd_set_param stdout 1
+		procd_set_param stderr 1
+		procd_set_param respawn 3600 5 5
+		procd_close_instance
+	fi
 }
 
 service_triggers() {

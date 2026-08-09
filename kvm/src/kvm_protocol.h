@@ -19,8 +19,14 @@ enum kvm_message_type {
     KVM_MSG_HELLO       = 0x10,
     KVM_MSG_PING        = 0x11,
     KVM_MSG_VIDEO_PROFILE = 0x12,
+    KVM_MSG_POWER       = 0x13,
     KVM_MSG_ACK         = 0x80,
     KVM_MSG_ERROR       = 0x81,
+};
+
+enum kvm_power_action {
+    KVM_POWER_SHORT_PRESS = 0x01,
+    KVM_POWER_LONG_PRESS  = 0x02,
 };
 
 enum kvm_key_action {
