@@ -45,12 +45,22 @@
         <button id="release-all" type="button" title="释放所有远程键盘和鼠标按键">释放全部</button>
         <span id="shortcut-status" role="status" aria-live="polite"></span>
       </section>
+      <section id="text-paste" aria-label="文本粘贴">
+        <span class="panel-title">文本粘贴</span>
+        <textarea id="paste-text" rows="4" maxlength="1024"
+                  placeholder="粘贴 ASCII 文本；按美式键盘布局逐键输入"></textarea>
+        <div class="paste-actions">
+          <button id="send-text" type="button">发送文本</button>
+          <button id="cancel-text" type="button" disabled>取消</button>
+        </div>
+        <span id="paste-status" role="status" aria-live="polite"></span>
+      </section>
       <footer>点击画面后可发送键盘和鼠标事件；断开连接时会自动释放按键。</footer>
     </aside>
     <section id="screen-wrap" tabindex="0">
       <img id="screen" alt="远程屏幕" draggable="false">
     </section>
   </main>
-  <script src="app.js?v=20"></script>
+  <script src="app.js?v=22"></script>
 </body>
 </html>

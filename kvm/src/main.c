@@ -23,6 +23,8 @@
 #define KVM_DEFAULT_PORT   8081
 #define KVM_DEFAULT_POWER_SHORT_MS 400
 #define KVM_DEFAULT_POWER_LONG_MS  5000
+#define KVM_TEXT_QUEUE_CAPACITY    2048
+#define KVM_TEXT_HALF_INTERVAL_US  15000
 
 #define CH9329_HEAD0       0x57
 #define CH9329_HEAD1       0xAB
@@ -54,6 +56,11 @@ struct uart_parser {
     size_t expected;
 };
 
+struct queued_key {
+    uint8_t modifiers;
+    uint8_t usage;
+};
+
 struct daemon_state {
     int serial_fd;
     int websocket_port;
@@ -78,6 +85,13 @@ struct daemon_state {
     uint64_t power_busy_until_ms;
     unsigned int video_idle_seconds;
     volatile sig_atomic_t video_idle_pid;
+    struct queued_key text_queue[KVM_TEXT_QUEUE_CAPACITY];
+    size_t text_queue_head;
+    size_t text_queue_count;
+    uint8_t text_current_usage;
+    int text_key_down;
+    int text_active;
+    lws_sorted_usec_list_t text_sul;
 };
 
 static struct daemon_state *g_state;
@@ -616,6 +630,113 @@ static void send_release_all(void)
         syslog(LOG_WARNING, "failed to send release-all: %s", strerror(errno));
 }
 
+static int send_key_action(uint8_t action, uint8_t modifiers, uint8_t usage)
+{
+    uint8_t payload[3] = { action, modifiers, usage };
+    uint8_t frame[KVM_PROTO_MAX_FRAME];
+    size_t length;
+
+    length = kvm_proto_build(frame, KVM_MSG_KEY, ++g_state->tx_seq,
+                             payload, sizeof(payload));
+    if (!length)
+        return -1;
+    return device_send_command(frame, length);
+}
+
+static void cancel_text_input(int release_keys)
+{
+    int had_input;
+
+    if (!g_state)
+        return;
+    had_input = g_state->text_active || g_state->text_key_down ||
+                g_state->text_queue_count;
+    lws_sul_cancel(&g_state->text_sul);
+    g_state->text_queue_head = 0;
+    g_state->text_queue_count = 0;
+    g_state->text_current_usage = 0;
+    g_state->text_key_down = 0;
+    g_state->text_active = 0;
+    if (release_keys && had_input)
+        send_release_all();
+}
+
+static void text_input_tick(lws_sorted_usec_list_t *sul)
+{
+    struct queued_key key;
+    size_t index;
+    int result;
+
+    (void)sul;
+    if (!g_state || !g_state->text_active)
+        return;
+
+    if (g_state->text_key_down) {
+        result = send_key_action(KVM_KEY_RELEASE, 0,
+                                 g_state->text_current_usage);
+        g_state->text_key_down = 0;
+        g_state->text_current_usage = 0;
+    } else if (g_state->text_queue_count) {
+        index = g_state->text_queue_head;
+        key = g_state->text_queue[index];
+        g_state->text_queue_head =
+            (index + 1) % KVM_TEXT_QUEUE_CAPACITY;
+        g_state->text_queue_count--;
+        result = send_key_action(KVM_KEY_PRESS, key.modifiers, key.usage);
+        g_state->text_current_usage = key.usage;
+        g_state->text_key_down = 1;
+    } else {
+        g_state->text_active = 0;
+        syslog(LOG_INFO, "text input completed");
+        return;
+    }
+
+    if (result < 0) {
+        syslog(LOG_WARNING, "text input serial write failed: %s",
+               strerror(errno));
+        cancel_text_input(1);
+        return;
+    }
+    lws_sul_schedule(g_state->context, 0, &g_state->text_sul,
+                     text_input_tick, KVM_TEXT_HALF_INTERVAL_US);
+}
+
+static int queue_text_keys(const uint8_t *payload, size_t payload_len)
+{
+    size_t key_count = payload_len / 2;
+    int was_idle = !g_state->text_active;
+
+    if (!key_count || payload_len % 2 ||
+        key_count > KVM_TEXT_QUEUE_CAPACITY - g_state->text_queue_count)
+        return -1;
+
+    for (size_t i = 0; i < key_count; i++) {
+        uint8_t modifiers = payload[i * 2];
+        uint8_t usage = payload[i * 2 + 1];
+
+        if ((modifiers & ~0x0f) || !usage)
+            return -1;
+    }
+    for (size_t i = 0; i < key_count; i++) {
+        size_t index = (g_state->text_queue_head +
+                        g_state->text_queue_count) % KVM_TEXT_QUEUE_CAPACITY;
+
+        uint8_t modifiers = payload[i * 2];
+        uint8_t usage = payload[i * 2 + 1];
+        g_state->text_queue[index].modifiers = modifiers;
+        g_state->text_queue[index].usage = usage;
+        g_state->text_queue_count++;
+    }
+
+    if (was_idle) {
+        send_release_all();
+        g_state->text_active = 1;
+        lws_sul_schedule(g_state->context, 0, &g_state->text_sul,
+                         text_input_tick, 1);
+    }
+    return 0;
+}
+
 static void add_client(struct client_session *client)
 {
     client->next = g_state->clients;
@@ -682,6 +803,10 @@ static int valid_client_command(const uint8_t *frame)
         return payload_len == 1 &&
                (kvm_proto_payload(frame)[0] == KVM_POWER_SHORT_PRESS ||
                 kvm_proto_payload(frame)[0] == KVM_POWER_LONG_PRESS);
+    case KVM_MSG_TEXT_KEYS:
+        return payload_len >= 2 && !(payload_len % 2);
+    case KVM_MSG_TEXT_CANCEL:
+        return payload_len == 0;
     default:
         return 0;
     }
@@ -779,6 +904,7 @@ static void watchdog_controller(void)
         return;
 
     syslog(LOG_WARNING, "controller heartbeat expired; releasing control");
+    cancel_text_input(0);
     send_release_all();
     client->controller = 0;
     g_state->controller = NULL;
@@ -845,6 +971,7 @@ static int callback_kvm(struct lws *wsi, enum lws_callback_reasons reason,
          * recovery path when an old browser connection is half-dead. */
         if (g_state->controller && g_state->controller != client) {
             syslog(LOG_INFO, "replacing previous controller connection");
+            cancel_text_input(0);
             send_release_all();
             g_state->controller->controller = 0;
         }
@@ -887,6 +1014,23 @@ static int callback_kvm(struct lws *wsi, enum lws_callback_reasons reason,
             return 0;
         }
 
+        if (command_type == KVM_MSG_TEXT_KEYS) {
+            int result = queue_text_keys(kvm_proto_payload(in),
+                                         kvm_proto_payload_length(in));
+            queue_ack(client, kvm_proto_seq(in), result == 0 ? 0 : 1);
+            return 0;
+        }
+
+        if (command_type == KVM_MSG_TEXT_CANCEL) {
+            cancel_text_input(1);
+            queue_ack(client, kvm_proto_seq(in), 0);
+            return 0;
+        }
+
+        if (command_type == KVM_MSG_KEY ||
+            command_type == KVM_MSG_RELEASE_ALL)
+            cancel_text_input(command_type == KVM_MSG_KEY);
+
         /* ESP32 needs a heartbeat for its HID release watchdog. CH9329 has
          * no equivalent watchdog, so resend keyboard state once per second;
          * this repairs a report that may have been corrupted by ttyS0
@@ -895,7 +1039,7 @@ static int callback_kvm(struct lws *wsi, enum lws_callback_reasons reason,
             int result;
 
             if (g_state->backend == SERIAL_BACKEND_CH9329)
-                result = ch9329_send_keyboard();
+                result = g_state->text_active ? 0 : ch9329_send_keyboard();
             else
                 result = serial_write_all(g_state->serial_fd, in, length);
             if (result == 0 &&
@@ -930,8 +1074,10 @@ static int callback_kvm(struct lws *wsi, enum lws_callback_reasons reason,
         return 0;
 
     case LWS_CALLBACK_CLOSED:
-        if (client->controller)
+        if (client->controller) {
+            cancel_text_input(0);
             send_release_all();
+        }
         remove_client(client);
         if (!g_state->clients)
             schedule_video_idle_stop();
@@ -1098,6 +1244,7 @@ int main(int argc, char **argv)
     }
 
     if (state.controller) {
+        cancel_text_input(0);
         send_release_all();
         /* At 115200 baud this is enough time for the short release frame to
          * leave the UART, while avoiding an unbounded tcdrain() on a console
@@ -1105,6 +1252,7 @@ int main(int argc, char **argv)
         usleep(20000);
     }
 
+    lws_sul_cancel(&state.text_sul);
     lws_context_destroy(state.context);
     cancel_video_idle_stop();
     power_gpio_close();

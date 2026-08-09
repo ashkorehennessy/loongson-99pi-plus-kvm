@@ -17,6 +17,10 @@ const audioStatus = document.getElementById('audio-status');
 const powerShort = document.getElementById('power-short');
 const powerLong = document.getElementById('power-long');
 const powerStatus = document.getElementById('power-status');
+const pasteText = document.getElementById('paste-text');
+const sendText = document.getElementById('send-text');
+const cancelText = document.getElementById('cancel-text');
+const pasteStatus = document.getElementById('paste-status');
 
 const MAGIC0 = 0xa5;
 const MAGIC1 = 0x5a;
@@ -30,6 +34,8 @@ const MSG_HELLO = 0x10;
 const MSG_PING = 0x11;
 const MSG_VIDEO_PROFILE = 0x12;
 const MSG_POWER = 0x13;
+const MSG_TEXT_KEYS = 0x14;
+const MSG_TEXT_CANCEL = 0x15;
 const KEY_PRESS = 0x01;
 const KEY_RELEASE = 0x02;
 
@@ -52,6 +58,13 @@ let audioNextTime = 0;
 let audioRetryTimer = 0;
 let powerStatusTimer = 0;
 let powerWakeTimer = 0;
+let pasteStatusTimer = 0;
+let pasteAckTimer = 0;
+let pastePendingSequence = null;
+let pastePendingKind = '';
+let pasteChunks = [];
+let pasteCharacterCount = 0;
+let pasteSkippedCount = 0;
 const requestedStreamPort = Number(new URLSearchParams(location.search)
   .get('stream_port'));
 const streamPort = Number.isInteger(requestedStreamPort) &&
@@ -236,11 +249,17 @@ function frame(type, payload = []) {
   return out;
 }
 
+function sendTracked(type, payload = []) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return null;
+  if (socket.bufferedAmount > 65536) return null;
+  const packet = frame(type, payload);
+  const packetSequence = packet[4];
+  socket.send(packet);
+  return packetSequence;
+}
+
 function send(type, payload = []) {
-  if (!socket || socket.readyState !== WebSocket.OPEN) return false;
-  if (socket.bufferedAmount > 65536) return false;
-  socket.send(frame(type, payload));
-  return true;
+  return sendTracked(type, payload) !== null;
 }
 
 function setStatus(text, online) {
@@ -285,6 +304,8 @@ function connect() {
     pendingMouseWheel = 0;
     mouseDirty = false;
     clearTimeout(powerWakeTimer);
+    resetPasteTransfer();
+    cancelText.disabled = true;
     powerShort.disabled = true;
     powerLong.disabled = true;
     setTimeout(connect, 1500);
@@ -293,8 +314,10 @@ function connect() {
   ws.onerror = () => {
     if (socket === ws) setStatus('连接错误', false);
   };
-  ws.onmessage = () => {
+  ws.onmessage = (event) => {
     lastAckAt = Date.now();
+    if (event.data instanceof ArrayBuffer)
+      handleServerFrame(event.data);
   };
 }
 
@@ -359,6 +382,182 @@ function sendKey(action, event) {
   const mods = modifiers(event);
   const payload = [action, mods, keyUsage >= 0xe0 ? 0 : keyUsage];
   send(MSG_KEY, payload);
+}
+
+function asciiKey(character) {
+  const code = character.charCodeAt(0);
+  if (code >= 0x61 && code <= 0x7a)
+    return [0, 0x04 + code - 0x61];
+  if (code >= 0x41 && code <= 0x5a)
+    return [0x02, 0x04 + code - 0x41];
+  if (code >= 0x31 && code <= 0x39)
+    return [0, 0x1e + code - 0x31];
+  if (character === '0') return [0, 0x27];
+  if (character === '\n' || character === '\r') return [0, 0x28];
+  if (character === '\t') return [0, 0x2b];
+  if (character === ' ') return [0, 0x2c];
+
+  const punctuation = {
+    '-': [0, 0x2d], '_': [0x02, 0x2d],
+    '=': [0, 0x2e], '+': [0x02, 0x2e],
+    '[': [0, 0x2f], '{': [0x02, 0x2f],
+    ']': [0, 0x30], '}': [0x02, 0x30],
+    '\\': [0, 0x31], '|': [0x02, 0x31],
+    ';': [0, 0x33], ':': [0x02, 0x33],
+    "'": [0, 0x34], '"': [0x02, 0x34],
+    '`': [0, 0x35], '~': [0x02, 0x35],
+    ',': [0, 0x36], '<': [0x02, 0x36],
+    '.': [0, 0x37], '>': [0x02, 0x37],
+    '/': [0, 0x38], '?': [0x02, 0x38],
+    '!': [0x02, 0x1e], '@': [0x02, 0x1f],
+    '#': [0x02, 0x20], '$': [0x02, 0x21],
+    '%': [0x02, 0x22], '^': [0x02, 0x23],
+    '&': [0x02, 0x24], '*': [0x02, 0x25],
+    '(': [0x02, 0x26], ')': [0x02, 0x27],
+  };
+  return punctuation[character] || null;
+}
+
+function setPasteStatus(text, duration = 0) {
+  clearTimeout(pasteStatusTimer);
+  pasteStatus.textContent = text;
+  if (duration > 0) {
+    pasteStatusTimer = setTimeout(() => {
+      pasteStatus.textContent = '';
+      cancelText.disabled = true;
+    }, duration);
+  }
+}
+
+function resetPasteTransfer() {
+  clearTimeout(pasteAckTimer);
+  pasteAckTimer = 0;
+  pastePendingSequence = null;
+  pastePendingKind = '';
+  pasteChunks = [];
+}
+
+function failPasteTransfer(message) {
+  resetPasteTransfer();
+  send(MSG_TEXT_CANCEL);
+  cancelText.disabled = true;
+  setPasteStatus(message);
+}
+
+function waitForPasteAck(sequence, kind) {
+  pastePendingSequence = sequence;
+  pastePendingKind = kind;
+  clearTimeout(pasteAckTimer);
+  pasteAckTimer = setTimeout(() => {
+    failPasteTransfer('后端确认超时，已取消输入');
+  }, 2000);
+}
+
+function sendNextPasteChunk() {
+  if (!pasteChunks.length) {
+    const duration = pasteCharacterCount * 30 + 1000;
+    resetPasteTransfer();
+    setPasteStatus(`正在输入 ${pasteCharacterCount} 个字符${pasteSkippedCount ? `，跳过 ${pasteSkippedCount} 个不支持字符` : ''}`,
+                   duration);
+    return;
+  }
+
+  const sequenceNumber = sendTracked(MSG_TEXT_KEYS, pasteChunks[0]);
+  if (sequenceNumber === null) {
+    failPasteTransfer('发送队列失败，请重试');
+    return;
+  }
+  waitForPasteAck(sequenceNumber, 'chunk');
+}
+
+function handlePasteAck(acknowledgedSequence, ackStatus) {
+  if (pastePendingSequence === null ||
+      acknowledgedSequence !== pastePendingSequence)
+    return;
+
+  const kind = pastePendingKind;
+  clearTimeout(pasteAckTimer);
+  pasteAckTimer = 0;
+  pastePendingSequence = null;
+  pastePendingKind = '';
+  if (ackStatus !== 0) {
+    failPasteTransfer('后端拒绝了文本队列');
+    return;
+  }
+
+  if (kind === 'cancel') {
+    // Let the all-keys-up report settle before starting the first batch.
+    setTimeout(sendNextPasteChunk, 40);
+    return;
+  }
+  if (kind === 'chunk') {
+    pasteChunks.shift();
+    sendNextPasteChunk();
+  }
+}
+
+function handleServerFrame(buffer) {
+  const data = new Uint8Array(buffer);
+  if (data.length < 9 || data[0] !== MAGIC0 || data[1] !== MAGIC1 ||
+      data[2] !== VERSION)
+    return;
+  const payloadLength = data[5] | (data[6] << 8);
+  if (data.length !== payloadLength + 9 ||
+      crc16(data, 2, 5 + payloadLength) !==
+        (data[7 + payloadLength] | (data[8 + payloadLength] << 8)))
+    return;
+  if (data[3] === 0x80 && payloadLength === 2)
+    handlePasteAck(data[7], data[8]);
+}
+
+sendText.addEventListener('click', () => {
+  const normalized = pasteText.value.replace(/\r\n?/g, '\n');
+  const keys = [];
+  let skipped = 0;
+
+  for (const character of normalized) {
+    const key = asciiKey(character);
+    if (key) keys.push(key);
+    else skipped++;
+  }
+  if (!keys.length) {
+    setPasteStatus(skipped ? '没有可发送的 ASCII 字符' : '请先输入文本');
+    return;
+  }
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    setPasteStatus('控制通道未连接');
+    return;
+  }
+
+  resetPasteTransfer();
+  pasteChunks = [];
+  for (let offset = 0; offset < keys.length; offset += 32) {
+    pasteChunks.push(keys.slice(offset, offset + 32).flat());
+  }
+  pasteCharacterCount = keys.length;
+  pasteSkippedCount = skipped;
+  pasteText.value = '';
+  cancelText.disabled = false;
+  setPasteStatus('正在初始化文本队列…');
+  const cancelSequence = sendTracked(MSG_TEXT_CANCEL);
+  if (cancelSequence === null) {
+    failPasteTransfer('无法初始化文本队列');
+    return;
+  }
+  waitForPasteAck(cancelSequence, 'cancel');
+});
+
+cancelText.addEventListener('click', () => {
+  resetPasteTransfer();
+  if (send(MSG_TEXT_CANCEL)) setPasteStatus('已取消并释放按键', 1200);
+  else setPasteStatus('控制通道未连接');
+  cancelText.disabled = true;
+});
+
+function isEditableTarget(target) {
+  return target instanceof HTMLInputElement ||
+         target instanceof HTMLTextAreaElement ||
+         target instanceof HTMLSelectElement || target?.isContentEditable;
 }
 
 function setShortcutStatus(text) {
@@ -426,12 +625,14 @@ releaseAll.addEventListener('click', () => {
 });
 
 window.addEventListener('keydown', (event) => {
+  if (isEditableTarget(event.target)) return;
   if (event.repeat) return;
   sendKey(KEY_PRESS, event);
   event.preventDefault();
 });
 
 window.addEventListener('keyup', (event) => {
+  if (isEditableTarget(event.target)) return;
   sendKey(KEY_RELEASE, event);
   event.preventDefault();
 });
@@ -587,7 +788,10 @@ setInterval(flushMouse, 16);
 setInterval(() => {
   if (!socket || socket.readyState !== WebSocket.OPEN)
     return;
-  send(MSG_PING);
+  // The daemon currently has a one-frame response slot per client. Avoid a
+  // heartbeat ACK replacing the text-transfer ACK we are waiting for.
+  if (pastePendingSequence === null)
+    send(MSG_PING);
   if (Date.now() - lastAckAt > 5000)
     socket.close();
 }, 1000);

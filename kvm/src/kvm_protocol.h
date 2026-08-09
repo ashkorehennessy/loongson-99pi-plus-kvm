@@ -20,6 +20,8 @@ enum kvm_message_type {
     KVM_MSG_PING        = 0x11,
     KVM_MSG_VIDEO_PROFILE = 0x12,
     KVM_MSG_POWER       = 0x13,
+    KVM_MSG_TEXT_KEYS   = 0x14,
+    KVM_MSG_TEXT_CANCEL = 0x15,
     KVM_MSG_ACK         = 0x80,
     KVM_MSG_ERROR       = 0x81,
 };

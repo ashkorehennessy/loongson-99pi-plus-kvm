@@ -72,7 +72,8 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 
 #video-presets,
 #power-control,
-#shortcut-bar {
+#shortcut-bar,
+#text-paste {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -93,6 +94,30 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 #video-presets > button,
 #power-control > button,
 #shortcut-bar > button { width: 100%; }
+
+#paste-text {
+  width: 100%;
+  min-height: 5.5em;
+  resize: vertical;
+  border: 1px solid #555;
+  border-radius: 6px;
+  background: #111;
+  color: inherit;
+  padding: 7px;
+  font: .78rem/1.35 ui-monospace, monospace;
+}
+
+.paste-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+}
+
+#paste-status {
+  min-height: 1.2em;
+  color: #7ee787;
+  font-size: .75rem;
+}
 
 #power-long { color: #ffb4ad; }
 
@@ -171,7 +196,7 @@ footer {
     padding: 4px;
   }
   header { padding: 7px; }
-  #video-presets, #power-control, #shortcut-bar { padding: 6px; }
-  #video-presets button, #power-control button, #shortcut-bar button, #special-key { font-size: .72rem; }
+  #video-presets, #power-control, #shortcut-bar, #text-paste { padding: 6px; }
+  #video-presets button, #power-control button, #shortcut-bar button, #text-paste button, #special-key { font-size: .72rem; }
   footer { font-size: .7rem; }
 }

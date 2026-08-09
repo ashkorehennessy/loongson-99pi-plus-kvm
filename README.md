@@ -23,6 +23,7 @@ USB HID 固件作为备选后端。
 - 静态画面相同帧丢弃
 - 三个一键视频预设：720p20、720p15、1080p8
 - GPIO 模拟电源键，支持短按开关机和二次确认的长按强制关机
+- 类 SolusVM 的文本粘贴，按美式键盘布局限速模拟逐键输入
 - LuCI 配置、状态显示和服务重启
 - 视频与键鼠服务分离，切换预设不会中断控制通道
 - 采集卡冷启动未就绪或重新插入后，视频服务会持续重试并自动恢复
@@ -93,8 +94,8 @@ LuCI       ---> Applications ---> luci-app-loongson-kvm
 
 ```sh
 apk add --allow-untrusted \
-  /tmp/loongson-kvm-0.3.0-r1.apk \
-  /tmp/luci-app-loongson-kvm-0.3.0-r1.apk
+  /tmp/loongson-kvm-0.3.1-r1.apk \
+  /tmp/luci-app-loongson-kvm-0.3.1-r1.apk
 
 /etc/init.d/kvm enable
 /etc/init.d/kvm-video enable
@@ -121,6 +122,11 @@ LuCI 入口位于“服务 → KVM”。
 再次打开 `/kvm/` 会通过控制 WebSocket 自动唤醒视频。休眠会被被控电脑视为 HDMI
 显示器拔出，可在 LuCI 关闭“空闲时休眠视频”以保持 EDID/显示器常驻。KVM 页面在线
 期间不会休眠；页面连接后电源按钮还会等待 3 秒，避免电脑启动早于 HDMI 就绪。
+
+“文本粘贴”将浏览器中的内容转换为 USB HID 按键，以每个字符约 30 ms 的节奏
+排队发送，适合输入命令、地址和配置内容。当前支持美式键盘布局下的可打印 ASCII、
+换行和 Tab；非 ASCII 字符会被跳过，文本不会写入日志，加入队列后输入框会立即清空。
+发送期间可点击“取消”，按真实键盘、释放全部或断开控制连接也会清空队列并释放按键。
 
 ## HDMI 音频
 
