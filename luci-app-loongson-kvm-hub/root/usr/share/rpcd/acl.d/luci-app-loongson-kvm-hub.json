@@ -1,0 +1,17 @@
+{
+	"luci-app-loongson-kvm-hub": {
+		"description": "Grant access to N5105 Cascade KVM Hub configuration",
+		"read": {
+			"ubus": {
+				"service": [ "list" ]
+			},
+			"uci": [ "kvm-hub" ]
+		},
+		"write": {
+			"ubus": {
+				"luci": [ "setInitAction" ]
+			},
+			"uci": [ "kvm-hub" ]
+		}
+	}
+}

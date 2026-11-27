@@ -1,0 +1,44 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+USE_PROCD=1
+
+start_service() {
+	config_load kvm-hub
+
+	config_get_bool enabled main enabled 1
+	[ "$enabled" -eq 0 ] && return 0
+
+	config_get listen_port main listen_port 8081
+	config_get edge_host main edge_host 192.168.5.130
+	config_get edge_port main edge_port 8081
+	config_get edge_stream_port main edge_stream_port 8080
+	config_get edge_audio_port main edge_audio_port 8082
+	config_get hub_url main hub_url 'http://192.168.5.1/kvm/'
+	config_get secret main secret ''
+	config_get vaapi_device main vaapi_device '/dev/dri/renderD128'
+	config_get default_profile main default_profile 2
+	config_get idle_timeout main idle_timeout 30
+
+	ln -sf /tmp/kvm-hub-status.json /www/kvm/hub-status.json
+
+	procd_open_instance hub
+	procd_set_param command /usr/sbin/kvm-hub \
+		-e "$edge_host" \
+		-p "$listen_port" \
+		-c "$edge_port" \
+		-m "$edge_stream_port" \
+		-a "$edge_audio_port" \
+		-u "$hub_url" \
+		-v "$vaapi_device" \
+		-P "$default_profile" \
+		-i "$idle_timeout"
+	[ -n "$secret" ] && procd_append_param command -k "$secret"
+	procd_set_param env LIBVA_DRIVER_NAME=iHD
+	procd_set_param respawn 3600 5 5
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger kvm-hub
+}

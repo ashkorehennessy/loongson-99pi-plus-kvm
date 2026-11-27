@@ -12,15 +12,32 @@
 #define KVM_PROTO_MAX_FRAME    (9 + KVM_PROTO_MAX_PAYLOAD)
 
 enum kvm_message_type {
-    KVM_MSG_KEY         = 0x01,
-    KVM_MSG_MOUSE       = 0x02,
-    KVM_MSG_RELEASE_ALL = 0x03,
-    KVM_MSG_MOUSE_ABS   = 0x04,
-    KVM_MSG_HELLO       = 0x10,
-    KVM_MSG_PING        = 0x11,
-    KVM_MSG_VIDEO_PROFILE = 0x12,
-    KVM_MSG_ACK         = 0x80,
-    KVM_MSG_ERROR       = 0x81,
+    KVM_MSG_KEY            = 0x01,
+    KVM_MSG_MOUSE          = 0x02,
+    KVM_MSG_RELEASE_ALL    = 0x03,
+    KVM_MSG_MOUSE_ABS      = 0x04,
+    KVM_MSG_HELLO          = 0x10,
+    KVM_MSG_PING           = 0x11,
+    KVM_MSG_VIDEO_PROFILE  = 0x12,
+    KVM_MSG_POWER          = 0x13,
+    KVM_MSG_TEXT_KEYS      = 0x14,
+    KVM_MSG_TEXT_CANCEL    = 0x15,
+    KVM_MSG_HUB_REGISTER   = 0x20,
+    KVM_MSG_HUB_VIDEO      = 0x21,
+    KVM_MSG_HUB_UNREGISTER = 0x22,
+    KVM_MSG_ACK            = 0x80,
+    KVM_MSG_ERROR          = 0x81,
+    KVM_MSG_MODE_LOCKED    = 0x82,
+};
+
+enum kvm_hub_video_action {
+    KVM_HUB_VIDEO_STOP  = 0x00,
+    KVM_HUB_VIDEO_START = 0x01,
+};
+
+enum kvm_power_action {
+    KVM_POWER_SHORT_PRESS = 0x01,
+    KVM_POWER_LONG_PRESS  = 0x02,
 };
 
 enum kvm_key_action {

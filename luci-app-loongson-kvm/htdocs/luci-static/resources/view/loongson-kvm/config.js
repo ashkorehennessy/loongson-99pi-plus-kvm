@@ -245,6 +245,15 @@ return view.extend({
 		o.datatype = 'port';
 		o.rmempty = false;
 
+		o = s.taboption('network', form.Value, 'cascade_allow_ip', _('Allowed Cascade Hub IP'),
+			_('Optional. Restrict N5105/Hub takeover registration to a specific LAN IP (e.g. 192.168.5.1).'));
+		o.datatype = 'ip4addr';
+		o.placeholder = '192.168.5.1';
+
+		o = s.taboption('network', form.Value, 'cascade_secret', _('Cascade shared secret'),
+			_('Optional. Must match the secret configured on the N5105 KVM Hub if set.'));
+		o.password = true;
+
 		return m.render();
 	}
 });

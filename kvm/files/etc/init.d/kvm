@@ -17,6 +17,13 @@ start_service() {
 	config_get power_long_ms main power_long_ms 5000
 	config_get_bool video_idle_stop main video_idle_stop 1
 	config_get video_idle_timeout main video_idle_timeout 300
+	config_get cascade_secret main cascade_secret ''
+	config_get cascade_allow_ip main cascade_allow_ip ''
+
+	rm -f /tmp/kvm-video-cascade.env
+	printf '{"mode":"standalone"}\n' > /tmp/kvm-mode.json
+	ln -sf /tmp/kvm-mode.json /www/kvm/status.json
+
 	procd_open_instance daemon
 	procd_set_param command /usr/sbin/kvm-daemon \
 		-d "$serial" -p "$websocket_port" -e "$backend"
@@ -26,6 +33,10 @@ start_service() {
 		-s "$power_short_ms" -l "$power_long_ms"
 	[ "$video_idle_stop" -ne 0 ] && \
 		procd_append_param command -i "$video_idle_timeout"
+	[ -n "$cascade_secret" ] && \
+		procd_append_param command -k "$cascade_secret"
+	[ -n "$cascade_allow_ip" ] && \
+		procd_append_param command -H "$cascade_allow_ip"
 	procd_set_param respawn 3600 5 5
 	procd_close_instance
 

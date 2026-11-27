@@ -3,6 +3,8 @@
 START=96
 USE_PROCD=1
 
+CASCADE_ENV="/tmp/kvm-video-cascade.env"
+
 start_service() {
 	config_load kvm
 
@@ -14,6 +16,19 @@ start_service() {
 	config_get resolution main resolution '1280x720'
 	config_get_bool slowdown main slowdown 1
 	config_get drop_same_frames main drop_same_frames 30
+
+	cascade_mode=0
+	if [ -r "$CASCADE_ENV" ]; then
+		CASCADE_RESOLUTION=""
+		CASCADE_FPS=""
+		. "$CASCADE_ENV"
+		[ -n "$CASCADE_RESOLUTION" ] && resolution="$CASCADE_RESOLUTION"
+		[ -n "$CASCADE_FPS" ] && fps="$CASCADE_FPS"
+		slowdown=0
+		drop_same_frames=0
+		cascade_mode=1
+	fi
+
 	procd_open_instance ustreamer
 	procd_set_param command /usr/bin/ustreamer \
 		--device "$video_device" \
@@ -22,6 +37,7 @@ start_service() {
 		--host "$stream_host" \
 		--port "$stream_port" \
 		--static /www/kvm
+	[ "$cascade_mode" -ne 0 ] && procd_append_param command --buffers 2 --tcp-nodelay
 	[ "$slowdown" -ne 0 ] && procd_append_param command --slowdown
 	[ -n "$resolution" ] && procd_append_param command --resolution "$resolution"
 	[ "${drop_same_frames:-0}" -gt 0 ] 2>/dev/null && \

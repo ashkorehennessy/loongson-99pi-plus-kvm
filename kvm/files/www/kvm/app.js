@@ -21,6 +21,8 @@ const pasteText = document.getElementById('paste-text');
 const sendText = document.getElementById('send-text');
 const cancelText = document.getElementById('cancel-text');
 const pasteStatus = document.getElementById('paste-status');
+const cascadeLock = document.getElementById('cascade-lock');
+const cascadeLink = document.getElementById('cascade-link');
 
 const MAGIC0 = 0xa5;
 const MAGIC1 = 0x5a;
@@ -36,10 +38,13 @@ const MSG_VIDEO_PROFILE = 0x12;
 const MSG_POWER = 0x13;
 const MSG_TEXT_KEYS = 0x14;
 const MSG_TEXT_CANCEL = 0x15;
+const MSG_MODE_LOCKED = 0x82;
 const KEY_PRESS = 0x01;
 const KEY_RELEASE = 0x02;
 
 let socket = null;
+let cascadeLocked = false;
+let connectRetryTimer = 0;
 let sequence = 0;
 let mouseButtons = 0;
 let pendingMouseX = 0;
@@ -276,13 +281,70 @@ function loadStream(delay = 0) {
   }, delay);
 }
 
+function setCascadeLocked(locked, hubUrl = '') {
+  if (locked) {
+    cascadeLocked = true;
+    clearTimeout(connectRetryTimer);
+    connectRetryTimer = 0;
+    clearTimeout(streamRetryTimer);
+    streamRetryTimer = 0;
+    clearTimeout(powerWakeTimer);
+    screen.removeAttribute('src');
+    stopAudio();
+    if (socket) {
+      const ws = socket;
+      socket = null;
+      ws.close();
+    }
+    if (hubUrl && /^https?:\/\//i.test(hubUrl)) {
+      cascadeLink.href = hubUrl;
+      cascadeLink.hidden = false;
+    } else {
+      cascadeLink.hidden = true;
+    }
+    cascadeLock.hidden = false;
+    setStatus('已由上级网关接管', false);
+    return;
+  }
+
+  if (!cascadeLocked)
+    return;
+  cascadeLocked = false;
+  cascadeLock.hidden = true;
+  connect();
+}
+
+async function pollModeStatus() {
+  try {
+    const response = await fetch('status.json', { cache: 'no-store' });
+    if (!response.ok) return false;
+    const data = await response.json();
+    if (data && data.mode === 'cascade') {
+      setCascadeLocked(true, data.hub_url || '');
+      return true;
+    }
+    setCascadeLocked(false);
+    return false;
+  } catch {
+    return cascadeLocked;
+  }
+}
+
 function connect() {
+  if (cascadeLocked)
+    return;
+  clearTimeout(connectRetryTimer);
+  connectRetryTimer = 0;
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
   const ws = new WebSocket(`${scheme}://${location.hostname}:8081/`, 'kvm-v1');
   socket = ws;
   ws.binaryType = 'arraybuffer';
 
   ws.onopen = () => {
+    if (cascadeLocked) {
+      ws.close();
+      return;
+    }
     lastAckAt = Date.now();
     setStatus('控制通道已连接', true);
     hint.hidden = true;
@@ -293,7 +355,8 @@ function connect() {
 
   ws.onclose = () => {
     if (socket !== ws) return;
-    setStatus('已断开，正在重连…', false);
+    socket = null;
+    setStatus(cascadeLocked ? '已由上级网关接管' : '已断开，正在重连…', false);
     hint.hidden = false;
     clearTimeout(streamRetryTimer);
     screen.removeAttribute('src');
@@ -308,7 +371,8 @@ function connect() {
     cancelText.disabled = true;
     powerShort.disabled = true;
     powerLong.disabled = true;
-    setTimeout(connect, 1500);
+    if (!cascadeLocked)
+      connectRetryTimer = setTimeout(connect, 1500);
   };
 
   ws.onerror = () => {
@@ -508,6 +572,10 @@ function handleServerFrame(buffer) {
     return;
   if (data[3] === 0x80 && payloadLength === 2)
     handlePasteAck(data[7], data[8]);
+  if (data[3] === MSG_MODE_LOCKED) {
+    const hubUrl = new TextDecoder().decode(data.slice(7, 7 + payloadLength));
+    setCascadeLocked(true, hubUrl);
+  }
 }
 
 sendText.addEventListener('click', () => {
@@ -801,4 +869,7 @@ fullscreen.addEventListener('click', () => {
   else screenWrap.requestFullscreen?.();
 });
 
-connect();
+setInterval(pollModeStatus, 3000);
+pollModeStatus().then((locked) => {
+  if (!locked) connect();
+});

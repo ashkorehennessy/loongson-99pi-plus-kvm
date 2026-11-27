@@ -7,6 +7,13 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <div id="cascade-lock" hidden>
+    <div class="cascade-card">
+      <h2>已由上级 KVM 网关接管</h2>
+      <p id="cascade-message">当前龙芯 99Pi Plus 处于级联高画质搬运模式，本机直连控制已禁用。当上级 N5105 离线后，本页面将自动恢复可用。</p>
+      <a id="cascade-link" class="cascade-btn" href="#" hidden>前往 N5105 H.264 KVM</a>
+    </div>
+  </div>
   <main>
     <aside id="control-panel">
       <header>
@@ -61,6 +68,6 @@
       <img id="screen" alt="远程屏幕" draggable="false">
     </section>
   </main>
-  <script src="app.js?v=22"></script>
+  <script src="app.js?v=23"></script>
 </body>
 </html>

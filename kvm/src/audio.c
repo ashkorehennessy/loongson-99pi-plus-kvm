@@ -21,6 +21,7 @@
 #define AUDIO_PAYLOAD_MAX      8192
 #define AUDIO_PACKET_MAX       (AUDIO_HEADER_SIZE + AUDIO_PAYLOAD_MAX)
 #define AUDIO_RING_SIZE        32
+#define KVM_MODE_STATUS_PATH   "/tmp/kvm-mode.json"
 
 struct audio_packet {
     uint64_t sequence;
@@ -251,6 +252,41 @@ static void *capture_audio(void *argument)
     return NULL;
 }
 
+static int audio_client_allowed(struct lws *wsi)
+{
+    FILE *fp = fopen(KVM_MODE_STATUS_PATH, "r");
+    char buf[384];
+    size_t n;
+    char *ip_key;
+    char *start;
+    char *end;
+    char raw[64];
+    const char *peer;
+
+    if (!fp)
+        return 1;
+    n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+
+    if (!strstr(buf, "\"mode\":\"cascade\""))
+        return 1;
+
+    ip_key = strstr(buf, "\"hub_ip\":\"");
+    if (!ip_key)
+        return 0;
+    start = ip_key + 10;
+    end = strchr(start, '"');
+    if (!end || end == start)
+        return 0;
+
+    memset(raw, 0, sizeof(raw));
+    lws_get_peer_simple(wsi, raw, sizeof(raw));
+    peer = strncmp(raw, "::ffff:", 7) == 0 ? raw + 7 : raw;
+    return strlen(peer) == (size_t)(end - start) &&
+           memcmp(peer, start, (size_t)(end - start)) == 0;
+}
+
 static int callback_audio(struct lws *wsi, enum lws_callback_reasons reason,
                           void *user, void *in, size_t length)
 {
@@ -262,6 +298,10 @@ static int callback_audio(struct lws *wsi, enum lws_callback_reasons reason,
 
     switch (reason) {
     case LWS_CALLBACK_ESTABLISHED:
+        if (!audio_client_allowed(wsi)) {
+            syslog(LOG_INFO, "rejected direct audio listener while cascade hub is active");
+            return -1;
+        }
         pthread_mutex_lock(&state->lock);
         client->next_sequence = state->latest_sequence + 1;
         state->clients++;

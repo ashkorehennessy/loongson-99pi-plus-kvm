@@ -25,6 +25,8 @@
 #define KVM_DEFAULT_POWER_LONG_MS  5000
 #define KVM_TEXT_QUEUE_CAPACITY    2048
 #define KVM_TEXT_HALF_INTERVAL_US  15000
+#define KVM_MODE_STATUS_PATH       "/tmp/kvm-mode.json"
+#define KVM_CASCADE_VIDEO_ENV_PATH "/tmp/kvm-video-cascade.env"
 
 #define CH9329_HEAD0       0x57
 #define CH9329_HEAD1       0xAB
@@ -45,6 +47,9 @@ struct client_session {
     struct daemon_state *state;
     struct lws *wsi;
     int controller;
+    int is_hub;
+    int close_after_write;
+    char peer_ip[64];
     uint64_t last_rx_ms;
     unsigned char tx[LWS_PRE + KVM_PROTO_MAX_FRAME];
     size_t tx_len;
@@ -69,6 +74,11 @@ struct daemon_state {
     struct lws_context *context;
     struct client_session *clients;
     struct client_session *controller;
+    struct client_session *hub;
+    const char *cascade_secret;
+    const char *cascade_allow_ip;
+    char hub_url[64];
+    char hub_ip[64];
     struct uart_parser parser;
     uint8_t tx_seq;
     uint8_t keyboard_report[8];
@@ -92,6 +102,7 @@ struct daemon_state {
     int text_key_down;
     int text_active;
     lws_sorted_usec_list_t text_sul;
+    lws_sorted_usec_list_t watchdog_sul;
 };
 
 static struct daemon_state *g_state;
@@ -737,6 +748,97 @@ static int queue_text_keys(const uint8_t *payload, size_t payload_len)
     return 0;
 }
 
+static void normalize_peer_ip(struct lws *wsi, char *out, size_t out_size)
+{
+    char raw[64];
+    const char *src;
+
+    memset(raw, 0, sizeof(raw));
+    lws_get_peer_simple(wsi, raw, sizeof(raw));
+    src = strncmp(raw, "::ffff:", 7) == 0 ? raw + 7 : raw;
+    snprintf(out, out_size, "%s", src);
+}
+
+static void json_escape_copy(char *dst, size_t dst_size, const char *src)
+{
+    size_t j = 0;
+
+    if (!dst_size)
+        return;
+    for (size_t i = 0; src && src[i] && j + 2 < dst_size; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c < 0x20 || c == 0x7f)
+            continue;
+        if (c == '"' || c == '\\') {
+            if (j + 3 >= dst_size)
+                break;
+            dst[j++] = '\\';
+        }
+        dst[j++] = (char)c;
+    }
+    dst[j] = '\0';
+}
+
+static void write_mode_status(const char *mode, const char *hub_url,
+                              const char *hub_ip)
+{
+    char tmp_path[PATH_MAX];
+    char safe_url[160];
+    char safe_ip[128];
+    char content[384];
+    int fd;
+    size_t len;
+    ssize_t written;
+
+    json_escape_copy(safe_url, sizeof(safe_url), hub_url ? hub_url : "");
+    json_escape_copy(safe_ip, sizeof(safe_ip), hub_ip ? hub_ip : "");
+    snprintf(content, sizeof(content),
+             "{\"mode\":\"%s\",\"hub_url\":\"%s\",\"hub_ip\":\"%s\"}\n",
+             mode, safe_url, safe_ip);
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", KVM_MODE_STATUS_PATH);
+
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return;
+    len = strlen(content);
+    written = write(fd, content, len);
+    close(fd);
+    if (written == (ssize_t)len)
+        rename(tmp_path, KVM_MODE_STATUS_PATH);
+    else
+        unlink(tmp_path);
+}
+
+static int write_cascade_video_env(uint16_t width, uint16_t height, uint8_t fps)
+{
+    char tmp_path[PATH_MAX];
+    char content[128];
+    int fd;
+    size_t len;
+    ssize_t written;
+
+    snprintf(content, sizeof(content),
+             "CASCADE_RESOLUTION=%ux%u\nCASCADE_FPS=%u\n",
+             (unsigned int)width, (unsigned int)height, (unsigned int)fps);
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", KVM_CASCADE_VIDEO_ENV_PATH);
+
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return -1;
+    len = strlen(content);
+    written = write(fd, content, len);
+    close(fd);
+    if (written != (ssize_t)len) {
+        unlink(tmp_path);
+        return -1;
+    }
+    if (rename(tmp_path, KVM_CASCADE_VIDEO_ENV_PATH) < 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+    return 0;
+}
+
 static void add_client(struct client_session *client)
 {
     client->next = g_state->clients;
@@ -757,6 +859,8 @@ static void remove_client(struct client_session *client)
 
     if (g_state->controller == client)
         g_state->controller = NULL;
+    if (g_state->hub == client)
+        g_state->hub = NULL;
 }
 
 static void queue_to_client(struct client_session *client,
@@ -781,6 +885,146 @@ static void queue_ack(struct client_session *client, uint8_t sequence,
     queue_to_client(client, frame, length);
 }
 
+static void queue_mode_locked(struct client_session *client, int close_after)
+{
+    uint8_t frame[KVM_PROTO_MAX_FRAME];
+    size_t url_len = strlen(g_state->hub_url);
+    size_t length;
+
+    if (url_len > KVM_PROTO_MAX_PAYLOAD)
+        url_len = KVM_PROTO_MAX_PAYLOAD;
+    length = kvm_proto_build(frame, KVM_MSG_MODE_LOCKED, ++g_state->tx_seq,
+                             (const uint8_t *)g_state->hub_url, url_len);
+    if (close_after)
+        client->close_after_write = 1;
+    queue_to_client(client, frame, length);
+}
+
+static void exit_cascade_mode(const char *reason)
+{
+    int was_cascade = g_state->hub != NULL || g_state->hub_ip[0] != '\0';
+
+    cancel_text_input(0);
+    send_release_all();
+    g_state->hub = NULL;
+    g_state->controller = NULL;
+    g_state->hub_url[0] = '\0';
+    g_state->hub_ip[0] = '\0';
+    unlink(KVM_CASCADE_VIDEO_ENV_PATH);
+    cancel_video_idle_stop();
+    run_video_action("stop");
+    write_mode_status("standalone", "", "");
+    if (was_cascade)
+        syslog(LOG_NOTICE, "cascade ended (%s); restored standalone mode",
+               reason ? reason : "disconnected");
+}
+
+static int handle_hub_register(struct client_session *client,
+                               const uint8_t *frame)
+{
+    const uint8_t *payload = kvm_proto_payload(frame);
+    uint16_t payload_len = kvm_proto_payload_length(frame);
+    uint8_t url_len;
+    const uint8_t *secret;
+    size_t secret_len;
+    struct client_session *cursor;
+
+    if (payload_len < 2)
+        return -1;
+    url_len = payload[1];
+    if (url_len > sizeof(g_state->hub_url) - 1 ||
+        (size_t)(2 + url_len) > payload_len)
+        return -1;
+
+    if (g_state->cascade_allow_ip && g_state->cascade_allow_ip[0] &&
+        strcmp(client->peer_ip, g_state->cascade_allow_ip) != 0) {
+        syslog(LOG_WARNING, "rejected cascade hub from unauthorized IP %s",
+               client->peer_ip);
+        return -1;
+    }
+
+    secret = payload + 2 + url_len;
+    secret_len = payload_len - (2 + url_len);
+    if (g_state->cascade_secret && g_state->cascade_secret[0]) {
+        size_t expected = strlen(g_state->cascade_secret);
+        if (secret_len != expected ||
+            memcmp(secret, g_state->cascade_secret, expected) != 0) {
+            syslog(LOG_WARNING, "rejected cascade hub with invalid secret from %s",
+                   client->peer_ip);
+            return -1;
+        }
+    }
+
+    cancel_text_input(0);
+    send_release_all();
+    cancel_video_idle_stop();
+
+    if (g_state->hub && g_state->hub != client) {
+        g_state->hub->is_hub = 0;
+        g_state->hub->controller = 0;
+        g_state->hub->close_after_write = 1;
+        lws_callback_on_writable(g_state->hub->wsi);
+    }
+
+    memcpy(g_state->hub_url, payload + 2, url_len);
+    g_state->hub_url[url_len] = '\0';
+    snprintf(g_state->hub_ip, sizeof(g_state->hub_ip), "%s", client->peer_ip);
+
+    client->is_hub = 1;
+    client->controller = 1;
+    g_state->hub = client;
+    g_state->controller = client;
+
+    /* Lock out any existing direct browser sessions immediately. */
+    for (cursor = g_state->clients; cursor; cursor = cursor->next) {
+        if (cursor == client)
+            continue;
+        cursor->controller = 0;
+        cursor->is_hub = 0;
+        queue_mode_locked(cursor, 1);
+    }
+
+    /* Stop any standalone video capture; Hub will start high-res capture on demand. */
+    unlink(KVM_CASCADE_VIDEO_ENV_PATH);
+    run_video_action("stop");
+    write_mode_status("cascade", g_state->hub_url, g_state->hub_ip);
+    syslog(LOG_NOTICE, "cascade hub registered from %s (url=%s)",
+           g_state->hub_ip, g_state->hub_url);
+    return 0;
+}
+
+static int handle_hub_video(const uint8_t *payload, uint16_t payload_len)
+{
+    uint8_t action;
+
+    if (payload_len != 6)
+        return -1;
+    action = payload[0];
+    if (action == KVM_HUB_VIDEO_STOP) {
+        unlink(KVM_CASCADE_VIDEO_ENV_PATH);
+        run_video_action("stop");
+        syslog(LOG_INFO, "cascade hub stopped video capture");
+        return 0;
+    }
+    if (action == KVM_HUB_VIDEO_START) {
+        uint16_t width = kvm_proto_le16(payload + 1);
+        uint16_t height = kvm_proto_le16(payload + 3);
+        uint8_t fps = payload[5];
+
+        if (width < 320 || width > 1920 || height < 240 || height > 1080 ||
+            fps < 1 || fps > 60)
+            return -1;
+        if (write_cascade_video_env(width, height, fps) < 0)
+            return -1;
+        cancel_video_idle_stop();
+        run_video_action("restart");
+        syslog(LOG_INFO, "cascade hub started video capture (%ux%u@%u)",
+               (unsigned int)width, (unsigned int)height, (unsigned int)fps);
+        return 0;
+    }
+    return -1;
+}
+
 static int valid_client_command(const uint8_t *frame)
 {
     uint8_t type = kvm_proto_type(frame);
@@ -796,6 +1040,7 @@ static int valid_client_command(const uint8_t *frame)
     case KVM_MSG_RELEASE_ALL:
     case KVM_MSG_HELLO:
     case KVM_MSG_PING:
+    case KVM_MSG_HUB_UNREGISTER:
         return payload_len == 0;
     case KVM_MSG_VIDEO_PROFILE:
         return payload_len == 1;
@@ -807,6 +1052,10 @@ static int valid_client_command(const uint8_t *frame)
         return payload_len >= 2 && !(payload_len % 2);
     case KVM_MSG_TEXT_CANCEL:
         return payload_len == 0;
+    case KVM_MSG_HUB_REGISTER:
+        return payload_len >= 2;
+    case KVM_MSG_HUB_VIDEO:
+        return payload_len == 6;
     default:
         return 0;
     }
@@ -895,12 +1144,29 @@ static void watchdog_controller(void)
     struct client_session *candidate;
     uint64_t now;
 
+    now = monotonic_ms();
+    if (!now)
+        return;
+
+    if (g_state->hub) {
+        client = g_state->hub;
+        if (client->last_rx_ms && now - client->last_rx_ms > 5000) {
+            struct lws *hub_wsi = client->wsi;
+
+            client->is_hub = 0;
+            client->controller = 0;
+            client->close_after_write = 1;
+            exit_cascade_mode("heartbeat timeout");
+            lws_callback_on_writable(hub_wsi);
+        }
+        return;
+    }
+
     client = g_state->controller;
     if (!client)
         return;
 
-    now = monotonic_ms();
-    if (!now || !client->last_rx_ms || now - client->last_rx_ms <= 5000)
+    if (!client->last_rx_ms || now - client->last_rx_ms <= 5000)
         return;
 
     syslog(LOG_WARNING, "controller heartbeat expired; releasing control");
@@ -912,7 +1178,7 @@ static void watchdog_controller(void)
     /* A second browser tab may have been connected as view-only. Let it
      * take over after the original tab has gone stale. */
     for (candidate = g_state->clients; candidate; candidate = candidate->next) {
-        if (candidate == client)
+        if (candidate == client || candidate->close_after_write)
             continue;
         candidate->controller = 1;
         candidate->last_rx_ms = now;
@@ -922,6 +1188,16 @@ static void watchdog_controller(void)
     }
     if (!g_state->controller)
         schedule_video_idle_stop();
+}
+
+static void watchdog_tick(lws_sorted_usec_list_t *sul)
+{
+    (void)sul;
+    if (!g_running || !g_state || !g_state->context)
+        return;
+    watchdog_controller();
+    lws_sul_schedule(g_state->context, 0, &g_state->watchdog_sul,
+                     watchdog_tick, 1000 * LWS_US_PER_MS);
 }
 
 static int schedule_video_profile(uint8_t profile)
@@ -963,29 +1239,19 @@ static int callback_kvm(struct lws *wsi, enum lws_callback_reasons reason,
 
     switch (reason) {
     case LWS_CALLBACK_ESTABLISHED:
+        memset(client, 0, sizeof(*client));
         client->state = g_state;
         client->wsi = wsi;
         client->last_rx_ms = monotonic_ms();
-
-        /* This is a single-user KVM. A newly opened page is the most useful
-         * recovery path when an old browser connection is half-dead. */
-        if (g_state->controller && g_state->controller != client) {
-            syslog(LOG_INFO, "replacing previous controller connection");
-            cancel_text_input(0);
-            send_release_all();
-            g_state->controller->controller = 0;
-        }
-        client->controller = 1;
+        normalize_peer_ip(wsi, client->peer_ip, sizeof(client->peer_ip));
         add_client(client);
-        g_state->controller = client;
-        wake_video();
         return 0;
 
     case LWS_CALLBACK_RECEIVE:
     {
         uint8_t command_type;
 
-        if (!client->controller || !in || length > KVM_PROTO_MAX_FRAME)
+        if (client->close_after_write || !in || length > KVM_PROTO_MAX_FRAME)
             return 0;
         if (!lws_is_final_fragment(wsi) || lws_remaining_packet_payload(wsi))
             return 0;
@@ -995,6 +1261,61 @@ static int callback_kvm(struct lws *wsi, enum lws_callback_reasons reason,
         client->last_rx_ms = monotonic_ms();
         command_type = kvm_proto_type(in);
 
+        if (command_type == KVM_MSG_HUB_REGISTER) {
+            int result = handle_hub_register(client, in);
+            if (result < 0) {
+                client->close_after_write = 1;
+                queue_ack(client, kvm_proto_seq(in), 1);
+            } else {
+                queue_ack(client, kvm_proto_seq(in), 0);
+            }
+            return 0;
+        }
+
+        if (command_type == KVM_MSG_HUB_UNREGISTER) {
+            if (!client->is_hub) {
+                queue_ack(client, kvm_proto_seq(in), 1);
+                return 0;
+            }
+            client->is_hub = 0;
+            client->controller = 0;
+            exit_cascade_mode("hub unregistered");
+            queue_ack(client, kvm_proto_seq(in), 0);
+            return 0;
+        }
+
+        if (command_type == KVM_MSG_HUB_VIDEO) {
+            int result = client->is_hub
+                ? handle_hub_video(kvm_proto_payload(in),
+                                   kvm_proto_payload_length(in))
+                : -1;
+            queue_ack(client, kvm_proto_seq(in), result == 0 ? 0 : 1);
+            return 0;
+        }
+
+        /* When a cascade hub is active, direct browser sessions are locked out. */
+        if (g_state->hub && !client->is_hub) {
+            queue_mode_locked(client, 1);
+            return 0;
+        }
+
+        /* In standalone mode, promote the connecting browser to controller
+         * on its first valid frame (normally HELLO) and wake video. */
+        if (!client->is_hub && !client->controller) {
+            if (g_state->controller && g_state->controller != client) {
+                syslog(LOG_INFO, "replacing previous controller connection");
+                cancel_text_input(0);
+                send_release_all();
+                g_state->controller->controller = 0;
+            }
+            client->controller = 1;
+            g_state->controller = client;
+            wake_video();
+        }
+
+        if (!client->controller)
+            return 0;
+
         /* HELLO is only a browser/daemon handshake. Do not put it on the
          * console UART. */
         if (command_type == KVM_MSG_HELLO) {
@@ -1003,7 +1324,8 @@ static int callback_kvm(struct lws *wsi, enum lws_callback_reasons reason,
         }
 
         if (command_type == KVM_MSG_VIDEO_PROFILE) {
-            int result = schedule_video_profile(kvm_proto_payload(in)[0]);
+            int result = client->is_hub ? -1
+                : schedule_video_profile(kvm_proto_payload(in)[0]);
             queue_ack(client, kvm_proto_seq(in), result == 0 ? 0 : 1);
             return 0;
         }
@@ -1071,15 +1393,24 @@ static int callback_kvm(struct lws *wsi, enum lws_callback_reasons reason,
                 return -1;
             client->tx_len = 0;
         }
+        if (client->close_after_write)
+            return -1;
         return 0;
 
     case LWS_CALLBACK_CLOSED:
+        if (client == g_state->hub) {
+            client->is_hub = 0;
+            client->controller = 0;
+            remove_client(client);
+            exit_cascade_mode("hub connection closed");
+            return 0;
+        }
         if (client->controller) {
             cancel_text_input(0);
             send_release_all();
         }
         remove_client(client);
-        if (!g_state->clients)
+        if (!g_state->hub && !g_state->controller)
             schedule_video_idle_stop();
         return 0;
 
@@ -1111,7 +1442,8 @@ static void print_usage(const char *program)
     fprintf(stderr,
             "Usage: %s [-d serial] [-p websocket-port] "
             "[-e ch9329|esp32] [-b] [-g gpio] [-a 0|1] "
-            "[-s short-ms] [-l long-ms] [-i video-idle-seconds]\n",
+            "[-s short-ms] [-l long-ms] [-i video-idle-seconds] "
+            "[-k cascade-secret] [-H cascade-allow-ip]\n",
             program);
 }
 
@@ -1130,7 +1462,7 @@ int main(int argc, char **argv)
     state.power_short_ms = KVM_DEFAULT_POWER_SHORT_MS;
     state.power_long_ms = KVM_DEFAULT_POWER_LONG_MS;
 
-    while ((option = getopt(argc, argv, "d:p:e:bg:a:s:l:i:h")) != -1) {
+    while ((option = getopt(argc, argv, "d:p:e:bg:a:s:l:i:k:H:h")) != -1) {
         switch (option) {
         case 'd':
             serial_path = optarg;
@@ -1165,6 +1497,12 @@ int main(int argc, char **argv)
             break;
         case 'i':
             state.video_idle_seconds = (unsigned int)atoi(optarg);
+            break;
+        case 'k':
+            state.cascade_secret = optarg;
+            break;
+        case 'H':
+            state.cascade_allow_ip = optarg;
             break;
         case 'h':
         default:
@@ -1229,7 +1567,11 @@ int main(int argc, char **argv)
            state.backend == SERIAL_BACKEND_CH9329 ? "ch9329" : "esp32",
            state.blind_serial, state.power_gpio, state.video_idle_seconds);
 
+    unlink(KVM_CASCADE_VIDEO_ENV_PATH);
+    write_mode_status("standalone", "", "");
     schedule_video_idle_stop();
+    lws_sul_schedule(state.context, 0, &state.watchdog_sul,
+                     watchdog_tick, 1000 * LWS_US_PER_MS);
 
     while (g_running) {
         if (lws_service(state.context, 0) < 0) {
@@ -1243,7 +1585,11 @@ int main(int argc, char **argv)
         watchdog_controller();
     }
 
-    if (state.controller) {
+    lws_sul_cancel(&state.watchdog_sul);
+
+    if (state.hub)
+        exit_cascade_mode("daemon shutting down");
+    else if (state.controller) {
         cancel_text_input(0);
         send_release_all();
         /* At 115200 baud this is enough time for the short release frame to
@@ -1251,6 +1597,8 @@ int main(int argc, char **argv)
          * UART with a missing peer. */
         usleep(20000);
     }
+    unlink(KVM_CASCADE_VIDEO_ENV_PATH);
+    write_mode_status("standalone", "", "");
 
     lws_sul_cancel(&state.text_sul);
     lws_context_destroy(state.context);

@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>N5105 KVM Hub (H.264)</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <aside id="control-panel">
+      <header>
+        <h1>N5105 KVM Hub</h1>
+        <span id="status" class="offline">连接中…</span>
+        <span id="hint">正在连接控制与 H.264 通道…</span>
+        <span id="video-stats"></span>
+        <button id="fullscreen" type="button">画面全屏</button>
+        <button id="audio-toggle" type="button" aria-pressed="false">开启声音</button>
+        <span id="audio-status" role="status" aria-live="polite"></span>
+      </header>
+      <section id="video-presets" aria-label="H.264 视频预设">
+        <span class="panel-title">H.264 硬件转码预设</span>
+        <button type="button" data-profile="1">流畅 · 720p30</button>
+        <button type="button" data-profile="2">均衡 · 1080p20</button>
+        <button type="button" data-profile="3">清晰 · 1080p30</button>
+        <button type="button" data-profile="4">高帧 · 720p60</button>
+        <button type="button" data-profile="5">极速 · 1080p60</button>
+        <span id="profile-status" role="status" aria-live="polite"></span>
+      </section>
+      <section id="power-control" aria-label="电源控制">
+        <span class="panel-title">电源控制</span>
+        <button id="power-short" type="button" disabled>按下电源键</button>
+        <button id="power-long" type="button" disabled>强制关机（长按）</button>
+        <span id="power-status" role="status" aria-live="polite"></span>
+      </section>
+      <section id="shortcut-bar" aria-label="远程快捷键">
+        <span class="panel-title">快捷键</span>
+        <button type="button" data-mods="5" data-usage="76">Ctrl+Alt+Del</button>
+        <button type="button" data-mods="3" data-usage="41">Ctrl+Shift+Esc</button>
+        <button type="button" data-mods="4" data-usage="61">Alt+F4</button>
+        <button type="button" data-mods="8" data-usage="0">Win</button>
+        <button type="button" data-mods="8" data-usage="15">Win+L</button>
+        <button type="button" data-mods="0" data-usage="70">Print Screen</button>
+        <div class="special-key-row">
+          <select id="special-key" aria-label="更多远程按键"></select>
+          <button id="send-special" type="button">发送</button>
+        </div>
+        <button id="release-all" type="button" title="释放所有远程键盘和鼠标按键">释放全部</button>
+        <span id="shortcut-status" role="status" aria-live="polite"></span>
+      </section>
+      <section id="text-paste" aria-label="文本粘贴">
+        <span class="panel-title">文本粘贴</span>
+        <textarea id="paste-text" rows="4" maxlength="1024"
+                  placeholder="粘贴 ASCII 文本；按美式键盘布局逐键输入"></textarea>
+        <div class="paste-actions">
+          <button id="send-text" type="button">发送文本</button>
+          <button id="cancel-text" type="button" disabled>取消</button>
+        </div>
+        <span id="paste-status" role="status" aria-live="polite"></span>
+      </section>
+      <footer>N5105 Intel VAAPI 硬件编码 H.264；点击画面即可发送键鼠事件。</footer>
+    </aside>
+    <section id="screen-wrap" tabindex="0">
+      <video id="screen" autoplay muted playsinline></video>
+    </section>
+  </main>
+  <script src="app.js?v=2"></script>
+</body>
+</html>
